@@ -1,0 +1,6 @@
+playwright>=1.49.0
+soundfile
+Pillow
+requests
+numpy
+edge-tts

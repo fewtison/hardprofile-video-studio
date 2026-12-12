@@ -1,0 +1,6 @@
+__pycache__/
+build_*/
+_hp_*/
+*.mp4
+ref_*.wav
+_probe.wav
