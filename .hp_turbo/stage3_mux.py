@@ -49,16 +49,18 @@ def _build_transition_clip(args):
             raise RuntimeError(f"Ошибка склейки перехода сцены {s_i}: {err.decode('utf-8', 'ignore')[-250:]}")
         return out_clip
 
-    # Pure-FFmpeg fallback (0 external Python packages required!)
+    # Pure-FFmpeg fallback (0 external Python packages required! FFmpeg 6/7/8 compatible)
     d = float(trans_frames + 1)
     u = f"((N+1)/{d:.1f})"
     s = f"({u}*{u}*(3-2*{u}))"
     expr = f"A*(1-{s})+B*{s}"
+    in_dur = f"{(trans_frames + 2) / float(fps):.4f}"
     cmd = [
         "ffmpeg", "-y",
-        "-loop", "1", "-framerate", str(fps), "-frames:v", str(trans_frames), "-i", last_jpg,
-        "-loop", "1", "-framerate", str(fps), "-frames:v", str(trans_frames), "-i", first_jpg,
+        "-loop", "1", "-framerate", str(fps), "-t", in_dur, "-i", last_jpg,
+        "-loop", "1", "-framerate", str(fps), "-t", in_dur, "-i", first_jpg,
         "-filter_complex", f"[0:v]format=rgb24[a];[1:v]format=rgb24[b];[a][b]blend=all_expr='{expr}',format=yuv420p",
+        "-frames:v", str(trans_frames),
         "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
         "-bf", "0",
         "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
@@ -68,7 +70,7 @@ def _build_transition_clip(args):
     ]
     res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg transition blend error {s_i}: {res.stderr.decode('utf-8', 'ignore')[-250:]}")
+        raise RuntimeError(f"FFmpeg transition blend error {s_i}: {res.stderr.decode('utf-8', 'ignore')[-1200:]}")
     return out_clip
 
 def main():
