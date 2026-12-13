@@ -4,7 +4,11 @@ import json
 import os
 import subprocess
 import time
-from PIL import Image
+
+try:
+    from PIL import Image as _PIL_Image
+except ImportError:
+    _PIL_Image = None
 
 def _index_all_files(root_dir: str) -> dict:
     idx = {}
@@ -15,14 +19,46 @@ def _index_all_files(root_dir: str) -> dict:
 
 def _build_transition_clip(args):
     s_i, last_jpg, first_jpg, trans_frames, fps, out_clip = args
-    im_a = Image.open(last_jpg).convert("RGB")
-    im_b = Image.open(first_jpg).convert("RGB")
-    if im_a.size != im_b.size:
-        im_b = im_b.resize(im_a.size, Image.Resampling.BILINEAR)
+    if _PIL_Image is not None:
+        im_a = _PIL_Image.open(last_jpg).convert("RGB")
+        im_b = _PIL_Image.open(first_jpg).convert("RGB")
+        if im_a.size != im_b.size:
+            im_b = im_b.resize(im_a.size)
+        cmd = [
+            "ffmpeg", "-y",
+            "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-i", "-",
+            "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
+            "-bf", "0",
+            "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
+            "-r", str(fps), "-video_track_timescale", "15360",
+            "-x264-params", "stitchable=1",
+            out_clip,
+        ]
+        pr = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for tr_i in range(trans_frames):
+            alpha = (tr_i + 1) / float(trans_frames + 1)
+            s_alpha = alpha * alpha * (3.0 - 2.0 * alpha)
+            blended = _PIL_Image.blend(im_a, im_b, s_alpha)
+            buf = io.BytesIO()
+            blended.save(buf, format="JPEG", quality=94)
+            pr.stdin.write(buf.getvalue())
+        pr.stdin.close()
+        err = pr.stderr.read()
+        pr.wait()
+        if pr.returncode != 0:
+            raise RuntimeError(f"Ошибка склейки перехода сцены {s_i}: {err.decode('utf-8', 'ignore')[-250:]}")
+        return out_clip
 
+    # Pure-FFmpeg fallback (0 external Python packages required!)
+    d = float(trans_frames + 1)
+    u = f"((N+1)/{d:.1f})"
+    s = f"({u}*{u}*(3-2*{u}))"
+    expr = f"A*(1-{s})+B*{s}"
     cmd = [
         "ffmpeg", "-y",
-        "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-i", "-",
+        "-loop", "1", "-framerate", str(fps), "-frames:v", str(trans_frames), "-i", last_jpg,
+        "-loop", "1", "-framerate", str(fps), "-frames:v", str(trans_frames), "-i", first_jpg,
+        "-filter_complex", f"[0:v]format=rgb24[a];[1:v]format=rgb24[b];[a][b]blend=all_expr='{expr}',format=yuv420p",
         "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
         "-bf", "0",
         "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
@@ -30,19 +66,9 @@ def _build_transition_clip(args):
         "-x264-params", "stitchable=1",
         out_clip,
     ]
-    pr = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    for tr_i in range(trans_frames):
-        alpha = (tr_i + 1) / float(trans_frames + 1)
-        s_alpha = alpha * alpha * (3.0 - 2.0 * alpha)
-        blended = Image.blend(im_a, im_b, s_alpha)
-        buf = io.BytesIO()
-        blended.save(buf, format="JPEG", quality=94)
-        pr.stdin.write(buf.getvalue())
-    pr.stdin.close()
-    err = pr.stderr.read()
-    pr.wait()
-    if pr.returncode != 0:
-        raise RuntimeError(f"Ошибка склейки перехода сцены {s_i}: {err.decode('utf-8', 'ignore')[-250:]}")
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg transition blend error {s_i}: {res.stderr.decode('utf-8', 'ignore')[-250:]}")
     return out_clip
 
 def main():
@@ -52,9 +78,14 @@ def main():
     os.makedirs(work_dir, exist_ok=True)
 
     file_map = _index_all_files(dl_dir)
-    for req in ("meta.json", "render_job.json", "lesson_master.wav"):
+    for req in ("meta.json", "render_job.json"):
         if req not in file_map:
-            raise SystemExit(f"❌ В скачанных артефактах не найден файл {req}")
+            raise SystemExit(f"❌ В артефактах не найден {req}")
+
+    has_m4a = "lesson_master.m4a" in file_map
+    has_wav = "lesson_master.wav" in file_map
+    if not has_m4a and not has_wav:
+        raise SystemExit("❌ В артефактах не найден мастер-звук (lesson_master.m4a / .wav)")
 
     with open(file_map["meta.json"], "r", encoding="utf-8") as mf:
         meta = json.load(mf)
@@ -65,7 +96,6 @@ def main():
     trans_frames = int(meta["transition_frames"])
     out_name = os.path.basename(meta["out_name"])
     scenes = job["scenes"]
-    master_wav = file_map["lesson_master.wav"]
 
     trans_tasks = []
     if trans_frames > 0 and len(scenes) > 1:
@@ -73,7 +103,7 @@ def main():
             lk = f"last_{s_i-1:02d}.jpg"
             fk = f"first_{s_i:02d}.jpg"
             if lk not in file_map or fk not in file_map:
-                raise SystemExit(f"❌ Не найдены граничные кадры перехода {lk} -> {fk}")
+                raise SystemExit(f"❌ Не найдены кадры перехода {lk} -> {fk}")
             out_tr = os.path.join(work_dir, f"trans_{s_i:02d}.mp4")
             trans_tasks.append((s_i, file_map[lk], file_map[fk], trans_frames, fps, out_tr))
 
@@ -102,18 +132,25 @@ def main():
             safe_p = p.replace("'", "'\\''")
             cf.write(f"file '{safe_p}'\n")
 
+    if has_m4a:
+        audio_in = file_map["lesson_master.m4a"]
+        audio_args = ["-c:a", "copy"]
+    else:
+        audio_in = file_map["lesson_master.wav"]
+        audio_args = ["-c:a", "aac", "-b:a", "256k"]
+
     subprocess.run([
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0", "-i", concat_txt,
-        "-i", master_wav,
+        "-i", audio_in,
         "-c:v", "copy",
-        "-c:a", "aac", "-b:a", "256k",
+        *audio_args,
         "-shortest", "-movflags", "+faststart",
         out_name,
     ], check=True)
 
     mb = os.path.getsize(out_name) / (1024 * 1024)
-    print(f"🔥 ФИНАЛЬНЫЙ МАСТЕР СОБРАН ЗА {time.time() - t0:.1f}с: {out_name} ({mb:.1f} МБ)", flush=True)
+    print(f"🔥 ФИНАЛЬНЫЙ МАСТЕР СОБРАН ЗА {time.time() - t0:.2f}с: {out_name} ({mb:.1f} МБ)", flush=True)
 
 if __name__ == "__main__":
     main()

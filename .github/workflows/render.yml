@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: "1/3 • Озвучка и таймлайн (Turbo TTS)"
+    name: "1/3 • Озвучка и таймлайн (Turbo TTS v3)"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -28,25 +28,25 @@ jobs:
     steps:
       - name: Checkout workspace
         uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          fetch-depth: 1
 
-      - name: Restore Python Virtualenv Cache
+      - name: Restore Audio Python Venv Cache
         uses: actions/cache@v4
         with:
-          path: ~/.hp_venv
-          key: hp-venv-py312-u24-v2-${{ hashFiles('requirements.txt') }}
+          path: ~/.hp_prep_venv
+          key: hp-prep-venv-u24-v3-${{ hashFiles('requirements.txt') }}
 
-      - name: Activate Python Environment
+      - name: Activate Fast Python Environment
         run: |
-          if [ ! -x "$HOME/.hp_venv/bin/python" ]; then
-            python -m venv "$HOME/.hp_venv"
-            "$HOME/.hp_venv/bin/pip" install -q --prefer-binary -r requirements.txt
+          if ! "$HOME/.hp_prep_venv/bin/python" -c "import numpy, soundfile, requests, PIL" 2>/dev/null; then
+            rm -rf "$HOME/.hp_prep_venv"
+            HP_PY=$(ls -1d /opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$HP_PY" ] || [ ! -x "$HP_PY" ]; then HP_PY=$(command -v python3); fi
+            "$HP_PY" -m venv "$HOME/.hp_prep_venv" || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv && python3 -m venv "$HOME/.hp_prep_venv")
+            "$HOME/.hp_prep_venv/bin/pip" install -q --disable-pip-version-check --prefer-binary -r requirements.txt
           fi
-          echo "$HOME/.hp_venv/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.hp_prep_venv/bin" >> "$GITHUB_PATH"
 
       - name: Restore ElevenLabs Audio Cache
         uses: actions/cache@v4
@@ -56,13 +56,13 @@ jobs:
           restore-keys: |
             eleven-cache-
 
-      - name: Synthesize Parallel Audio & Build Matrix Plan
+      - name: Synthesize Parallel Audio & Build 72-Core Plan
         id: prep
         run: |
           rm -f *.mp4
           python -u .hp_turbo/stage1_prepare.py
 
-      - name: Upload Render Plan
+      - name: Upload Render Plan & Engine
         if: steps.prep.outputs.mode == 'matrix'
         uses: actions/upload-artifact@v4
         with:
@@ -72,7 +72,7 @@ jobs:
           retention-days: 1
           compression-level: 1
 
-      - name: Upload Mastered Audio
+      - name: Upload Pre-Encoded Master Audio (AAC 256k)
         if: steps.prep.outputs.mode == 'matrix'
         uses: actions/upload-artifact@v4
         with:
@@ -80,7 +80,7 @@ jobs:
           path: _hp_audio
           if-no-files-found: error
           retention-days: 1
-          compression-level: 1
+          compression-level: 0
 
       - name: Upload Finished MP4 (Fallback Mode)
         if: steps.prep.outputs.mode == 'fallback_done'
@@ -105,30 +105,13 @@ jobs:
       PYTHONUNBUFFERED: "1"
 
     steps:
-      - name: Checkout engine
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Restore Python Virtualenv Cache
+      - name: Restore Playwright Driver Cache
         uses: actions/cache@v4
         with:
-          path: ~/.hp_venv
-          key: hp-venv-py312-u24-v2-${{ hashFiles('requirements.txt') }}
+          path: ~/.hp_pw_venv
+          key: hp-pw-driver-u24-v3
 
-      - name: Activate Environment & Verify System Chrome
-        run: |
-          if [ ! -x "$HOME/.hp_venv/bin/python" ]; then
-            python -m venv "$HOME/.hp_venv"
-            "$HOME/.hp_venv/bin/pip" install -q --prefer-binary -r requirements.txt
-          fi
-          echo "$HOME/.hp_venv/bin" >> "$GITHUB_PATH"
-          "$HOME/.hp_venv/bin/python" -c "import sys; sys.path.insert(0, '.hp_turbo'); import sitecustomize; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(args=['--no-sandbox','--disable-dev-shm-usage']); pg=b.new_page(); pg.set_content('<b>ok</b>'); pg.screenshot(type='jpeg'); b.close(); p.stop()" 2>/dev/null || ("$HOME/.hp_venv/bin/python" -m playwright install chromium && sudo "$HOME/.hp_venv/bin/python" -m playwright install-deps chromium)
-
-      - name: Download Render Plan
+      - name: Download Render Plan & Engine
         uses: actions/download-artifact@v4
         with:
           name: hp-render-plan
@@ -136,8 +119,16 @@ jobs:
 
       - name: Render 1080p@30fps H.264 Shard (4-Core AMD EPYC)
         run: |
+          if ! "$HOME/.hp_pw_venv/bin/python" -c "import playwright" 2>/dev/null; then
+            rm -rf "$HOME/.hp_pw_venv"
+            HP_PY=$(ls -1d /opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$HP_PY" ] || [ ! -x "$HP_PY" ]; then HP_PY=$(command -v python3); fi
+            "$HP_PY" -m venv "$HOME/.hp_pw_venv" || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv && python3 -m venv "$HOME/.hp_pw_venv")
+            "$HOME/.hp_pw_venv/bin/pip" install -q --disable-pip-version-check --prefer-binary "playwright>=1.49.0"
+          fi
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
-          python -u .hp_turbo/stage2_shard.py ${{ matrix.shard }}
+          STAGE2_PY=$(find _hp_plan -name "stage2_shard.py" | head -n 1)
+          "$HOME/.hp_pw_venv/bin/python" -u "$STAGE2_PY" ${{ matrix.shard }}
 
       - name: Upload Rendered H.264 Segments
         uses: actions/upload-artifact@v4
@@ -149,7 +140,7 @@ jobs:
           compression-level: 0
 
   mux:
-    name: "3/3 • Финальная склейка MP4 (Zero-Loss Mux)"
+    name: "3/3 • Мгновенная склейка MP4 (Zero-Setup Copy Mux)"
     needs: [prepare, render_shards]
     if: needs.prepare.outputs.mode == 'matrix'
     runs-on: ubuntu-latest
@@ -158,28 +149,6 @@ jobs:
       PYTHONUNBUFFERED: "1"
 
     steps:
-      - name: Checkout engine
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Restore Python Virtualenv Cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.hp_venv
-          key: hp-venv-py312-u24-v2-${{ hashFiles('requirements.txt') }}
-
-      - name: Activate Python Environment
-        run: |
-          if [ ! -x "$HOME/.hp_venv/bin/python" ]; then
-            python -m venv "$HOME/.hp_venv"
-            "$HOME/.hp_venv/bin/pip" install -q --prefer-binary -r requirements.txt
-          fi
-          echo "$HOME/.hp_venv/bin" >> "$GITHUB_PATH"
-
       - name: Download Plan, Master Audio & All Video Shards
         uses: actions/download-artifact@v4
         with:
@@ -189,7 +158,8 @@ jobs:
         run: |
           rm -f *.mp4
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
-          python -u .hp_turbo/stage3_mux.py
+          STAGE3_PY=$(find _dl_all -name "stage3_mux.py" | head -n 1)
+          python3 -u "$STAGE3_PY"
           ls -lh *.mp4
 
       - name: Upload Finished MP4

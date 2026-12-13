@@ -11,17 +11,18 @@ import subprocess
 import sys
 import threading
 import time
+import types
 
 _HP_STAGE = os.environ.get("HP_STAGE", "").strip().upper()
 _HP_LOCK = threading.Lock()
 _HP_PREWARM_DONE = False
 _HP_ELEVEN_TIER = os.environ.get("HP_ELEVEN_TIER", "").strip().lower()
+_MEM_TTS_CACHE = {}
 
 def _find_system_chrome() -> str:
     env_c = os.environ.get("HP_SYSTEM_CHROME", "").strip()
     if env_c and os.path.exists(env_c):
         return env_c
-    # Prefer official .deb Google Chrome pre-installed on GitHub ubuntu-latest (avoids Ubuntu 24.04 snap AppArmor)
     for cand in (
         "/usr/bin/google-chrome",
         "/usr/bin/google-chrome-stable",
@@ -30,53 +31,109 @@ def _find_system_chrome() -> str:
             return cand
     return ""
 
-def _patch_playwright():
-    try:
-        from playwright.sync_api._generated import BrowserType
-    except Exception:
-        return
-    if getattr(BrowserType.launch, "_hp_patched", False):
-        return
-    orig_launch = BrowserType.launch
+# In PREPARE stage (Audio & Plan), stub playwright in sys.modules so ensure_env()
+# passes in 0.0001s without installing Playwright or booting headless Chrome!
+if _HP_STAGE == "PREPARE":
+    if "playwright" not in sys.modules:
+        _pw_pkg = types.ModuleType("playwright")
+        _pw_sync = types.ModuleType("playwright.sync_api")
 
-    def fast_launch(self, *args, **kwargs):
-        chrome_bin = _find_system_chrome()
-        if (
-            chrome_bin
-            and getattr(self, "name", "chromium") == "chromium"
-            and "executable_path" not in kwargs
-            and "channel" not in kwargs
-        ):
-            try:
-                kw = dict(kwargs)
-                extra_args = list(kw.get("args") or [])
-                if "--allow-file-access-from-files" not in extra_args:
-                    extra_args.append("--allow-file-access-from-files")
-                kw["args"] = extra_args
-                return orig_launch(self, *args, executable_path=chrome_bin, **kw)
-            except Exception:
+        class _DummyBrowser:
+            def close(self):
                 pass
-        return orig_launch(self, *args, **kwargs)
 
-    fast_launch._hp_patched = True
-    BrowserType.launch = fast_launch
+        class _DummyBrowserType:
+            name = "chromium"
+            def launch(self, *args, **kwargs):
+                return _DummyBrowser()
 
-_orig_import = builtins.__import__
-def _hp_import(name, globals=None, locals=None, fromlist=(), level=0):
-    mod = _orig_import(name, globals, locals, fromlist, level)
-    if name == "playwright.sync_api" or name.startswith("playwright."):
-        _patch_playwright()
-    return mod
-builtins.__import__ = _hp_import
+        class _DummyPlaywrightCtx:
+            chromium = _DummyBrowserType()
+            def start(self):
+                return self
+            def stop(self):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+
+        def _dummy_sync_playwright():
+            return _DummyPlaywrightCtx()
+
+        _pw_sync.sync_playwright = _dummy_sync_playwright
+        _pw_pkg.sync_api = _pw_sync
+        sys.modules["playwright"] = _pw_pkg
+        sys.modules["playwright.sync_api"] = _pw_sync
+else:
+    def _patch_playwright():
+        try:
+            from playwright.sync_api._generated import BrowserType
+        except Exception:
+            return
+        if getattr(BrowserType.launch, "_hp_patched", False):
+            return
+        orig_launch = BrowserType.launch
+
+        def fast_launch(self, *args, **kwargs):
+            chrome_bin = _find_system_chrome()
+            if (
+                chrome_bin
+                and getattr(self, "name", "chromium") == "chromium"
+                and "executable_path" not in kwargs
+                and "channel" not in kwargs
+            ):
+                try:
+                    kw = dict(kwargs)
+                    extra_args = list(kw.get("args") or [])
+                    if "--allow-file-access-from-files" not in extra_args:
+                        extra_args.append("--allow-file-access-from-files")
+                    kw["args"] = extra_args
+                    return orig_launch(self, *args, executable_path=chrome_bin, **kw)
+                except Exception:
+                    pass
+            return orig_launch(self, *args, **kwargs)
+
+        fast_launch._hp_patched = True
+        BrowserType.launch = fast_launch
+
+    _orig_import = builtins.__import__
+    def _hp_import(name, globals=None, locals=None, fromlist=(), level=0):
+        mod = _orig_import(name, globals, locals, fromlist, level)
+        if name == "playwright.sync_api" or name.startswith("playwright."):
+            _patch_playwright()
+        return mod
+    builtins.__import__ = _hp_import
 
 if _HP_STAGE == "PREPARE":
+    # Thread-local persistent HTTP Keep-Alive Session so parallel ElevenLabs requests
+    # reuse open TLS 1.3 sockets without repeated handshakes
     try:
         import requests as _req_mod
+        _tls_local = threading.local()
         _orig_req_get = _req_mod.get
+        _orig_req_post = _req_mod.post
+        _orig_req_delete = getattr(_req_mod, "delete", None)
+
+        def _get_thread_session():
+            sess = getattr(_tls_local, "session", None)
+            if sess is None:
+                if hasattr(_req_mod, "Session"):
+                    sess = _req_mod.Session()
+                    try:
+                        from requests.adapters import HTTPAdapter
+                        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+                        sess.mount("https://", adapter)
+                        sess.mount("http://", adapter)
+                    except Exception:
+                        pass
+                _tls_local.session = sess
+            return sess
 
         def _hp_req_get(url, *args, **kwargs):
             global _HP_ELEVEN_TIER
-            resp = _orig_req_get(url, *args, **kwargs)
+            sess = _get_thread_session()
+            resp = sess.get(url, *args, **kwargs) if sess is not None else _orig_req_get(url, *args, **kwargs)
             try:
                 if "/user/subscription" in str(url) and resp.status_code == 200:
                     data = resp.json()
@@ -85,7 +142,20 @@ if _HP_STAGE == "PREPARE":
                 pass
             return resp
 
+        def _hp_req_post(url, *args, **kwargs):
+            sess = _get_thread_session()
+            return sess.post(url, *args, **kwargs) if sess is not None else _orig_req_post(url, *args, **kwargs)
+
+        def _hp_req_delete(url, *args, **kwargs):
+            sess = _get_thread_session()
+            if sess is not None:
+                return sess.delete(url, *args, **kwargs)
+            return _orig_req_delete(url, *args, **kwargs)
+
         _req_mod.get = _hp_req_get
+        _req_mod.post = _hp_req_post
+        if _orig_req_delete is not None:
+            _req_mod.delete = _hp_req_delete
     except Exception:
         pass
 
@@ -95,12 +165,12 @@ if _HP_STAGE == "PREPARE":
         if tier == "starter":
             return 3
         if tier == "creator":
-            return 4
+            return 5
         if tier == "pro":
-            return 6
-        if tier in ("scale", "growing_business", "enterprise"):
-            return 8
-        return 3
+            return 10
+        if tier in ("scale", "growing_business", "business", "enterprise"):
+            return 14
+        return 4
 
     def _run_parallel_tts_prewarm(g: dict):
         global _HP_PREWARM_DONE
@@ -108,16 +178,35 @@ if _HP_STAGE == "PREPARE":
             if _HP_PREWARM_DONE:
                 return
             scenes = g.get("SCENES")
-            synth_fn = g.get("synth_seamless_clause")
-            if not isinstance(scenes, list) or not callable(synth_fn):
+            orig_synth_fn = g.get("synth_seamless_clause")
+            if not isinstance(scenes, list) or not callable(orig_synth_fn):
                 return
             _HP_PREWARM_DONE = True
 
         voice_mode = str(g.get("VOICE_MODE", "ELEVENLABS")).strip().upper()
         try:
-            sig_params = inspect.signature(synth_fn).parameters
+            sig_params = inspect.signature(orig_synth_fn).parameters
         except Exception:
             sig_params = {}
+
+        # Wrap synth_seamless_clause with in-memory RAM cache so Step 2 sequential pass returns in <1ms
+        def _ram_cached_synth(plain_text, role, tag, prev_text="", next_text="", legacy_info=None, **kw):
+            mkey = (plain_text, role, prev_text, next_text)
+            cached_val = _MEM_TTS_CACHE.get(mkey)
+            if cached_val is not None:
+                return cached_val
+            call_kw = dict(kw)
+            if "prev_text" in sig_params:
+                call_kw["prev_text"] = prev_text
+            if "next_text" in sig_params:
+                call_kw["next_text"] = next_text
+            if "legacy_info" in sig_params and legacy_info is not None:
+                call_kw["legacy_info"] = legacy_info
+            res = orig_synth_fn(plain_text, role, tag, **call_kw)
+            _MEM_TTS_CACHE[mkey] = res
+            return res
+
+        g["synth_seamless_clause"] = _ram_cached_synth
 
         orig_scenes = g.get("ORIG_SCENES")
         scene_indices = g.get("SCENE_INDICES")
@@ -155,7 +244,7 @@ if _HP_STAGE == "PREPARE":
                 p_txt = sc_clauses[c_i - 1][0] if c_i > 0 else ""
                 n_txt = sc_clauses[c_i + 1][0] if (c_i + 1) < len(sc_clauses) else ""
                 vs_sig = json.dumps(role_map.get(c_role, c_role), sort_keys=True, ensure_ascii=False)
-                dedup_key = (c_txt, vs_sig, p_txt, n_txt)
+                dedup_key = (c_txt, c_role, vs_sig, p_txt, n_txt)
                 if dedup_key in seen_keys:
                     continue
                 seen_keys.add(dedup_key)
@@ -174,11 +263,11 @@ if _HP_STAGE == "PREPARE":
         if not tasks:
             return
 
-        workers = 6 if voice_mode == "STUDIO" else _tier_concurrency(_HP_ELEVEN_TIER)
+        workers = 8 if voice_mode == "STUDIO" else _tier_concurrency(_HP_ELEVEN_TIER)
         workers = max(1, min(workers, len(tasks)))
         t0 = time.time()
         orig_print(
-            f"⚡ [TURBO TTS] Параллельная озвучка {len(tasks)} реплик в {workers} потоков "
+            f"⚡ [TURBO TTS v3] Параллельная озвучка {len(tasks)} реплик в {workers} потоков Keep-Alive "
             f"(тариф: {_HP_ELEVEN_TIER or 'auto'})...",
             flush=True,
         )
@@ -192,14 +281,15 @@ if _HP_STAGE == "PREPARE":
                 kwargs["next_text"] = n_txt
             if "legacy_info" in sig_params and leg is not None:
                 kwargs["legacy_info"] = leg
-            res = synth_fn(c_txt, c_role, tag, **kwargs)
+            res = orig_synth_fn(c_txt, c_role, tag, **kwargs)
+            with _HP_LOCK:
+                _MEM_TTS_CACHE[(c_txt, c_role, p_txt, n_txt)] = res
             hit = bool(res[2]) if (isinstance(res, tuple) and len(res) >= 3) else False
             return hit
 
         api_cnt = 0
         cache_cnt = 0
         done_cnt = 0
-        warn_cnt = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             fut_map = {pool.submit(_exec_one, it): it for it in tasks}
             for fut in concurrent.futures.as_completed(fut_map):
@@ -211,12 +301,11 @@ if _HP_STAGE == "PREPARE":
                     else:
                         api_cnt += 1
                 except Exception as exc:
-                    warn_cnt += 1
                     done_cnt += 1
                     orig_print(f"  ⚠️ [TURBO TTS] Досинтез фразы в основном цикле ({exc})", flush=True)
-                if done_cnt % 10 == 0 or done_cnt == len(tasks):
+                if done_cnt % 12 == 0 or done_cnt == len(tasks):
                     orig_print(
-                        f"  ⚡ [TURBO TTS] Прогресс {done_cnt}/{len(tasks)} "
+                        f"  ⚡ [TURBO TTS] Готово {done_cnt}/{len(tasks)} "
                         f"(API: {api_cnt}, кэш: {cache_cnt}, {time.time() - t0:.1f}с)",
                         flush=True,
                     )
@@ -314,6 +403,7 @@ if _HP_STAGE == "PREPARE":
     def _export_matrix_bundle_and_exit(job_json_path: str, live_g: dict):
         plan_dir = os.environ.get("HP_PLAN_DIR", os.path.abspath("_hp_plan"))
         audio_dir = os.environ.get("HP_AUDIO_DIR", os.path.abspath("_hp_audio"))
+        turbo_src_dir = os.path.dirname(os.path.abspath(__file__))
         os.makedirs(plan_dir, exist_ok=True)
         os.makedirs(audio_dir, exist_ok=True)
 
@@ -331,7 +421,26 @@ if _HP_STAGE == "PREPARE":
 
         shutil.copyfile(board_src, os.path.join(plan_dir, "board.html"))
         shutil.copyfile(job_json_path, os.path.join(plan_dir, "render_job.json"))
-        shutil.copyfile(master_src, os.path.join(audio_dir, "lesson_master.wav"))
+
+        # Bundle worker & mux scripts right inside _hp_plan so Jobs 2 & 3 skip git checkout!
+        for helper_fn in ("stage2_shard.py", "stage3_mux.py", "sitecustomize.py"):
+            h_src = os.path.join(turbo_src_dir, helper_fn)
+            if os.path.isfile(h_src):
+                shutil.copyfile(h_src, os.path.join(plan_dir, helper_fn))
+
+        # Pre-encode AAC 256k M4A right here (~12 MB vs 45+ MB WAV) so Job 3 uses instant -c:a copy!
+        master_m4a = os.path.join(audio_dir, "lesson_master.m4a")
+        aac_rc = subprocess.call(
+            [
+                "ffmpeg", "-y", "-i", master_src,
+                "-c:a", "aac", "-b:a", "256k",
+                master_m4a,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if aac_rc != 0 or not os.path.isfile(master_m4a) or os.path.getsize(master_m4a) < 512:
+            shutil.copyfile(master_src, os.path.join(audio_dir, "lesson_master.wav"))
 
         scenes = job_data["scenes"]
         action_meta = job_data["action_meta"]
@@ -352,8 +461,8 @@ if _HP_STAGE == "PREPARE":
                 weights.append(w)
                 u_idx += 1
 
-        # Up to 12 parallel 4-vCPU public GitHub servers (48 vCPUs total, leaving headroom under 20-job cap)
-        target_shards = min(12, max(1, math.ceil(len(units) / 2.3)))
+        # Scale up to 18 parallel 4-vCPU public servers = 72 vCPUs simultaneously!
+        target_shards = min(18, max(1, len(units)))
         shards = _build_balanced_shards(weights, target_shards)
 
         meta_obj = {
@@ -375,8 +484,8 @@ if _HP_STAGE == "PREPARE":
 
         total_f = sum(u["frames"] for u in units) + max(0, len(scenes) - 1) * trans_frames
         orig_print(
-            f"⚡ [TURBO MATRIX] Мастер-звук и таймлайн ({total_f} кадр. / {total_f / fps:.1f}с) готовы! "
-            f"Поднимаем {len(shards)} параллельных 4-ядерных серверов ({len(shards) * 4} ядер EPYC) -> {out_name}",
+            f"⚡ [TURBO MATRIX v3] Мастер-звук AAC 256k и план ({total_f} кадр. / {total_f / fps:.1f}с) готовы! "
+            f"Запускаем {len(shards)} параллельных серверов ({len(shards) * 4} ядер EPYC) -> {out_name}",
             flush=True,
         )
         sys.stdout.flush()

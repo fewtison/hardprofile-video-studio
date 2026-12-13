@@ -1,13 +1,12 @@
 import base64
-import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import threading
 import time
-from PIL import Image
 
 def _locate_file(root_dir: str, filename: str) -> str:
     direct = os.path.join(root_dir, filename)
@@ -17,6 +16,37 @@ def _locate_file(root_dir: str, filename: str) -> str:
         if filename in files:
             return os.path.join(r, filename)
     raise FileNotFoundError(f"Не найден файл {filename} внутри {root_dir}")
+
+def _jpeg_dimensions(data: bytes) -> tuple:
+    n = len(data)
+    if n < 4 or data[0] != 0xFF or data[1] != 0xD8:
+        return (0, 0)
+    i = 2
+    while i < n - 9:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        while i < n and data[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = data[i]
+        i += 1
+        if marker in (0xD8, 0xD9) or (0xD0 <= marker <= 0xD7) or marker == 0x01:
+            continue
+        if i + 2 > n:
+            break
+        seg_len = (data[i] << 8) | data[i + 1]
+        if seg_len < 2 or i + seg_len > n:
+            break
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3):
+            if i + 7 <= n:
+                h = (data[i + 3] << 8) | data[i + 4]
+                w = (data[i + 5] << 8) | data[i + 6]
+                return (w, h)
+            break
+        i += seg_len
+    return (0, 0)
 
 def _split_local_workers(weights: list, max_w: int) -> list:
     n = len(weights)
@@ -53,6 +83,14 @@ def _split_local_workers(weights: list, max_w: int) -> list:
     return out
 
 def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int, u_start: int, u_end: int):
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        import sitecustomize as _sc  # noqa: F401
+    except Exception:
+        pass
+
     from playwright.sync_api import sync_playwright
 
     with open(_locate_file(plan_dir, "meta.json"), "r", encoding="utf-8") as mf:
@@ -86,31 +124,64 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         "-x264-params", "stitchable=1",
     ]
 
+    launch_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--allow-file-access-from-files",
+        "--window-size=1920,1080",
+        "--hide-scrollbars",
+        "--mute-audio",
+    ]
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(args=[
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
-            "--allow-file-access-from-files",
-            "--window-size=1920,1080",
-            "--hide-scrollbars",
-            "--mute-audio",
-        ])
+        try:
+            browser = p.chromium.launch(args=launch_args)
+        except Exception:
+            subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
+            if shutil.which("sudo"):
+                subprocess.run(["sudo", sys.executable, "-m", "playwright", "install-deps", "chromium"], check=False)
+            browser = p.chromium.launch(args=launch_args)
+
         page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
         for attempt in range(3):
             try:
-                page.goto(board_url, wait_until="networkidle", timeout=45000)
+                page.goto(board_url, wait_until="domcontentloaded", timeout=45000)
                 page.wait_for_function("window.__BOARD_READY__ === true", timeout=45000)
                 break
             except Exception:
                 if attempt == 2:
                     raise
-                time.sleep(1.5)
+                time.sleep(1.0)
+
+        cdp = None
+        cdp_mode = 0  # 0=verify_first_frame, 1=fast_cdp_verified, -1=playwright_fallback
+        try:
+            cdp = page.context.new_cdp_session(page)
+        except Exception:
+            cdp_mode = -1
 
         def grab_jpeg(qual: int) -> bytes:
+            nonlocal cdp_mode
+            if cdp is not None and cdp_mode >= 0:
+                try:
+                    res = cdp.send("Page.captureScreenshot", {
+                        "format": "jpeg",
+                        "quality": qual,
+                        "optimizeForSpeed": True,
+                    })
+                    raw = base64.b64decode(res["data"])
+                    if cdp_mode == 0:
+                        if _jpeg_dimensions(raw) != (1920, 1080):
+                            cdp_mode = -1
+                            return page.screenshot(type="jpeg", quality=qual)
+                        cdp_mode = 1
+                    return raw
+                except Exception:
+                    cdp_mode = -1
             return page.screenshot(type="jpeg", quality=qual)
 
         cur_scene_idx = None
@@ -271,10 +342,10 @@ def main():
         flush=True,
     )
 
-    hp_turbo_dir = os.path.abspath(".hp_turbo")
+    script_dir = os.path.dirname(os.path.abspath(__file__))
     env = os.environ.copy()
     old_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{hp_turbo_dir}:{old_pp}" if old_pp else hp_turbo_dir
+    env["PYTHONPATH"] = f"{script_dir}:{old_pp}" if old_pp else script_dir
 
     procs = []
     threads = []
@@ -285,7 +356,7 @@ def main():
     for w_i, (rel_a, rel_b) in enumerate(sub_slices):
         pr = subprocess.Popen(
             [
-                sys.executable, "-u", __file__,
+                sys.executable, "-u", os.path.abspath(__file__),
                 "--worker", plan_dir, out_dir,
                 str(shard_id), str(w_i),
                 str(u0 + rel_a), str(u0 + rel_b),
