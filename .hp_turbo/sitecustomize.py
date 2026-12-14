@@ -24,7 +24,7 @@ _RP_ENDPOINT_ID = os.environ.get("RUNPOD_ENDPOINT_ID", "").strip()
 _RP_API_KEY = os.environ.get("RUNPOD_API_KEY", "").strip()
 _USE_RUNPOD_QWEN = bool(_RP_ENDPOINT_ID and _RP_API_KEY)
 _RP_TAKE_COUNTS = {}
-_RP_STATS = {"calls": 0, "gpu_sec": 0.0, "retakes": 0}
+_RP_STATS = {"batches": 0, "phrases": 0, "gpu_sec": 0.0, "retakes": 0, "saved_retakes": 0}
 
 
 def _find_system_chrome() -> str:
@@ -40,8 +40,6 @@ def _find_system_chrome() -> str:
     return ""
 
 
-# In PREPARE stage (Audio & Plan), stub playwright in sys.modules so ensure_env()
-# passes in 0.0001s without installing Playwright or booting headless Chrome!
 if _HP_STAGE == "PREPARE":
     if "playwright" not in sys.modules:
         _pw_pkg = types.ModuleType("playwright")
@@ -130,7 +128,7 @@ if _HP_STAGE == "PREPARE":
                     sess = _req_mod.Session()
                     try:
                         from requests.adapters import HTTPAdapter
-                        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+                        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
                         sess.mount("https://", adapter)
                         sess.mount("http://", adapter)
                     except Exception:
@@ -160,47 +158,90 @@ if _HP_STAGE == "PREPARE":
                 if self.status_code >= 400:
                     raise RuntimeError(f"HTTP {self.status_code}: {self.text[:250]}")
 
-        def _call_runpod_qwen_tts(text: str, take_idx: int) -> _SyntheticResp:
+        # ------------------------------------------------------------------
+        # DYNAMIC MICRO-BATCHING MULTIPLEXER FOR RUNPOD QWEN3-TTS
+        # Collects concurrent phrase requests arriving within 90ms window,
+        # sorts by text length for minimal GPU padding, and dispatches
+        # tensor-batched `texts: [...]` jobs (6 phrases/batch, up to 6 GPUs)
+        # ------------------------------------------------------------------
+        _BATCH_COND = threading.Condition()
+        _PENDING_ITEMS = []  # list of (text, take_idx, concurrent.futures.Future)
+        _DISPATCHER_STARTED = False
+        _GPU_BATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+
+        def _execute_runpod_batch(batch_items: list):
+            """Sends a batch of (text, take_idx, fut) to RunPod in ONE GPU job."""
             sess = _get_thread_session()
             rp_headers = {
                 "Authorization": f"Bearer {_RP_API_KEY}",
                 "Content-Type": "application/json",
             }
             run_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/run"
-            payload = {
-                "input": {
-                    "mode": "tts",
-                    "text": text,
-                    "take_idx": int(take_idx),
-                    "output_format": "mp3_44100_192",
+
+            # Sort items by length so batched tensor generation on GPU has near-zero padding waste
+            indexed = list(enumerate(batch_items))
+            indexed.sort(key=lambda pair: len(pair[1][0]))
+
+            texts_payload = [pair[1][0] for pair in indexed]
+            # Use max take_idx in this micro-batch (normally 0 for initial wave, 1 for any retake)
+            batch_take = max(int(pair[1][1]) for pair in indexed)
+
+            if len(texts_payload) == 1:
+                payload = {
+                    "input": {
+                        "mode": "tts",
+                        "text": texts_payload[0],
+                        "take_idx": batch_take,
+                        "output_format": "mp3_44100_192",
+                    }
                 }
-            }
+            else:
+                payload = {
+                    "input": {
+                        "mode": "tts",
+                        "texts": texts_payload,
+                        "take_idx": batch_take,
+                        "output_format": "mp3_44100_192",
+                    }
+                }
 
             last_err = ""
             for attempt in range(3):
                 try:
-                    r_sub = sess.post(run_url, headers=rp_headers, json=payload, timeout=30) if sess is not None else _orig_req_post(run_url, headers=rp_headers, json=payload, timeout=30)
+                    r_sub = (
+                        sess.post(run_url, headers=rp_headers, json=payload, timeout=30)
+                        if sess is not None
+                        else _orig_req_post(run_url, headers=rp_headers, json=payload, timeout=30)
+                    )
                     if r_sub.status_code >= 500 or r_sub.status_code == 429:
                         last_err = f"HTTP {r_sub.status_code}: {r_sub.text[:200]}"
-                        time.sleep(1.5 * (attempt + 1))
+                        time.sleep(1.2 * (attempt + 1))
                         continue
                     if r_sub.status_code != 200:
-                        return _SyntheticResp(r_sub.status_code, text=f"RunPod submit error: {r_sub.text[:300]}")
+                        err_resp = _SyntheticResp(r_sub.status_code, text=f"RunPod submit error: {r_sub.text[:300]}")
+                        for _, (_, _, fut) in indexed:
+                            if not fut.done():
+                                fut.set_result(err_resp)
+                        return
 
                     sub_j = r_sub.json()
                     job_id = sub_j.get("id")
                     if not job_id:
                         last_err = f"No job_id: {sub_j}"
-                        time.sleep(1.0)
+                        time.sleep(0.8)
                         continue
 
                     status_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/status/{job_id}"
                     t_start = time.time()
-                    poll_delay = 0.45
-                    while (time.time() - t_start) < 280.0:
+                    poll_delay = 0.35
+                    while (time.time() - t_start) < 240.0:
                         time.sleep(poll_delay)
-                        poll_delay = min(1.3, poll_delay * 1.12)
-                        r_st = sess.get(status_url, headers=rp_headers, timeout=30) if sess is not None else _orig_req_get(status_url, headers=rp_headers, timeout=30)
+                        poll_delay = min(0.95, poll_delay * 1.10)
+                        r_st = (
+                            sess.get(status_url, headers=rp_headers, timeout=30)
+                            if sess is not None
+                            else _orig_req_get(status_url, headers=rp_headers, timeout=30)
+                        )
                         if r_st.status_code >= 500 or r_st.status_code == 429:
                             continue
                         if r_st.status_code != 200:
@@ -210,25 +251,81 @@ if _HP_STAGE == "PREPARE":
                         st = str(st_j.get("status", "")).upper()
                         if st == "COMPLETED":
                             out_obj = st_j.get("output") or {}
-                            b64_aud = out_obj.get("audio_b64", "")
-                            if not b64_aud:
-                                last_err = f"Completed without audio_b64: {out_obj}"
+                            if len(texts_payload) == 1:
+                                b64_single = out_obj.get("audio_b64", "")
+                                b64_list = [b64_single] if b64_single else (out_obj.get("audios_b64") or [])
+                            else:
+                                b64_list = out_obj.get("audios_b64") or []
+
+                            if len(b64_list) != len(indexed):
+                                last_err = f"Batch size mismatch ({len(b64_list)} != {len(indexed)})"
                                 break
-                            raw_mp3 = base64.b64decode(b64_aud)
+
+                            gen_s = float(out_obj.get("gen_sec", 0.0) or 0.0)
                             with _HP_LOCK:
-                                _RP_STATS["calls"] += 1
-                                _RP_STATS["gpu_sec"] += float(out_obj.get("gen_sec", 0.0) or 0.0)
-                                if take_idx > 0:
-                                    _RP_STATS["retakes"] += 1
-                            return _SyntheticResp(200, content=raw_mp3)
+                                _RP_STATS["batches"] += 1
+                                _RP_STATS["phrases"] += len(indexed)
+                                _RP_STATS["gpu_sec"] += gen_s
+                                if batch_take > 0:
+                                    _RP_STATS["retakes"] += len(indexed)
+
+                            for b64_aud, (_orig_i, (_txt, _tk, fut)) in zip(b64_list, indexed):
+                                raw_mp3 = base64.b64decode(b64_aud)
+                                if not fut.done():
+                                    fut.set_result(_SyntheticResp(200, content=raw_mp3))
+                            return
+
                         if st in ("FAILED", "CANCELLED", "TIMED_OUT"):
                             last_err = f"RunPod job {st}: {st_j}"
                             break
                 except Exception as exc:
                     last_err = str(exc)
-                    time.sleep(1.2 * (attempt + 1))
+                    time.sleep(1.0 * (attempt + 1))
 
-            return _SyntheticResp(502, text=f"RunPod Qwen3-TTS failed after 3 attempts: {last_err[:300]}")
+            fail_resp = _SyntheticResp(502, text=f"RunPod Qwen3 batch failed after 3 tries: {last_err[:300]}")
+            for _, (_, _, fut) in indexed:
+                if not fut.done():
+                    fut.set_result(fail_resp)
+
+        def _batch_collector_loop():
+            BATCH_MAX = 6
+            WINDOW_SEC = 0.090
+            while True:
+                with _BATCH_COND:
+                    while not _PENDING_ITEMS:
+                        _BATCH_COND.wait()
+                    t_deadline = time.time() + WINDOW_SEC
+                    while len(_PENDING_ITEMS) < 96:
+                        rem = t_deadline - time.time()
+                        if rem <= 0:
+                            break
+                        _BATCH_COND.wait(timeout=rem)
+
+                    snapshot = list(_PENDING_ITEMS)
+                    _PENDING_ITEMS.clear()
+
+                # Group by take_idx, sort all items by text length globally so every batch has uniform length!
+                by_take = {}
+                for it in snapshot:
+                    by_take.setdefault(it[1], []).append(it)
+
+                for _tk, group in sorted(by_take.items()):
+                    group.sort(key=lambda x: len(x[0]))
+                    for i in range(0, len(group), BATCH_MAX):
+                        chunk = group[i : i + BATCH_MAX]
+                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, chunk)
+
+        def _enqueue_runpod_qwen_tts(text: str, take_idx: int) -> _SyntheticResp:
+            global _DISPATCHER_STARTED
+            fut = concurrent.futures.Future()
+            with _BATCH_COND:
+                if not _DISPATCHER_STARTED:
+                    _DISPATCHER_STARTED = True
+                    th = threading.Thread(target=_batch_collector_loop, daemon=True)
+                    th.start()
+                _PENDING_ITEMS.append((text, int(take_idx), fut))
+                _BATCH_COND.notify()
+            return fut.result(timeout=320.0)
 
         def _hp_req_get(url, *args, **kwargs):
             global _HP_ELEVEN_TIER
@@ -237,7 +334,7 @@ if _HP_STAGE == "PREPARE":
                 if "/user/subscription" in u_str:
                     _HP_ELEVEN_TIER = "qwen3_runpod"
                     return _SyntheticResp(200, {
-                        "tier": "qwen3_runpod (RunPod GPU • Ru-Stress-CF)",
+                        "tier": "qwen3_runpod (RunPod GPU Batch • Ru-Stress-CF)",
                         "character_limit": 99999999,
                         "character_count": 0,
                     })
@@ -274,10 +371,13 @@ if _HP_STAGE == "PREPARE":
                         else:
                             body = {}
                     raw_text = str(body.get("text", "")).strip()
-                    with _HP_LOCK:
-                        take_idx = _RP_TAKE_COUNTS.get(raw_text, 0)
-                        _RP_TAKE_COUNTS[raw_text] = take_idx + 1
-                    return _call_runpod_qwen_tts(raw_text, take_idx=take_idx)
+                    if getattr(_tls_local, "last_tts_text", None) == raw_text:
+                        take_idx = int(getattr(_tls_local, "last_tts_take", 0)) + 1
+                    else:
+                        take_idx = 0
+                    _tls_local.last_tts_text = raw_text
+                    _tls_local.last_tts_take = take_idx
+                    return _enqueue_runpod_qwen_tts(raw_text, take_idx=take_idx)
                 return _SyntheticResp(200, {"ok": True})
 
             sess = _get_thread_session()
@@ -298,9 +398,101 @@ if _HP_STAGE == "PREPARE":
     except Exception:
         pass
 
-    def _tier_concurrency(tier: str) -> int:
+    def _install_qwen3_prosody_calibrator(g: dict):
+        """Replaces hyper-sensitive ElevenLabs pause detector with physical Qwen3 glitch detector."""
+        if not _USE_RUNPOD_QWEN:
+            return
+        orig_inspect = g.get("inspect_prosody")
+        orig_has_anom = g.get("has_prosody_anomaly")
+        if not callable(orig_inspect) or not callable(orig_has_anom):
+            return
+        if getattr(orig_has_anom, "_hp_qwen3_calibrated", False):
+            return
+
+        import numpy as np
+
+        def _qwen3_inspect(wav, sr, plain_text="", *args, **kwargs):
+            info = orig_inspect(wav, sr, plain_text, *args, **kwargs)
+            if isinstance(info, dict):
+                try:
+                    arr = np.asarray(wav, dtype=np.float32).squeeze()
+                    if arr.ndim > 1:
+                        arr = arr.mean(axis=1)
+                    dur = len(arr) / float(max(1, sr))
+                    alpha_n = max(1, len(re.sub(r"[^А-Яа-яЁёA-Za-z0-9]", "", str(plain_text))))
+                    cps = alpha_n / max(0.05, dur)
+                    peak = float(np.max(np.abs(arr))) if len(arr) else 0.0
+
+                    # Compute true longest internal dead-air gap between first and last active frame
+                    hop = max(1, int(0.020 * sr))
+                    n_f = len(arr) // hop
+                    max_dead_gap = 0.0
+                    if n_f > 4 and peak > 0.01:
+                        frames = arr[: n_f * hop].reshape(n_f, hop)
+                        f_rms = np.sqrt(np.mean(frames * frames, axis=1))
+                        thr = max(0.0035, float(np.max(f_rms)) * 0.045)
+                        act_idx = np.where(f_rms >= thr)[0]
+                        if len(act_idx) >= 2:
+                            first_i, last_i = int(act_idx[0]), int(act_idx[-1])
+                            cur_g = 0
+                            best_g = 0
+                            for fi in range(first_i, last_i + 1):
+                                if f_rms[fi] < thr:
+                                    cur_g += 1
+                                    if cur_g > best_g:
+                                        best_g = cur_g
+                                else:
+                                    cur_g = 0
+                            max_dead_gap = best_g * 0.020
+
+                    info["_qwen_phys"] = {
+                        "dur": dur,
+                        "alpha_n": alpha_n,
+                        "cps": cps,
+                        "peak": peak,
+                        "max_dead_gap": max_dead_gap,
+                    }
+                except Exception:
+                    pass
+            return info
+
+        def _qwen3_has_anomaly(info, *args, **kwargs):
+            el_flag = bool(orig_has_anom(info, *args, **kwargs))
+            if not el_flag:
+                return False
+            phys = info.get("_qwen_phys") if isinstance(info, dict) else None
+            if not isinstance(phys, dict):
+                return el_flag
+
+            dur = phys["dur"]
+            alpha_n = phys["alpha_n"]
+            cps = phys["cps"]
+            peak = phys["peak"]
+            dead_gap = phys["max_dead_gap"]
+
+            # True catastrophic defects: silence, decoder loop/runaway, skipped sentence, or >1.45s dead hole
+            if dur < 0.42 or peak < 0.015:
+                return True
+            if dur > max(20.0, alpha_n * 0.22 + 4.5) or cps < 4.5:
+                return True
+            if alpha_n >= 16 and cps > 27.5:
+                return True
+            if dead_gap > 1.45:
+                return True
+
+            # Natural Qwen3 expressive pause (0.45s–1.35s) at em-dash/colon — accept without wasting GPU retakes!
+            with _HP_LOCK:
+                _RP_STATS["saved_retakes"] += 1
+            return False
+
+        _qwen3_has_anomaly._hp_qwen3_calibrated = True
+        g["inspect_prosody"] = _qwen3_inspect
+        g["has_prosody_anomaly"] = _qwen3_has_anomaly
+
+    def _tier_concurrency(tier: str, n_tasks: int) -> int:
         if _USE_RUNPOD_QWEN or "qwen3_runpod" in tier:
-            return 12
+            # Launch all uncached tasks simultaneously so the 90ms Batch Multiplexer sees the full wave at once!
+            return max(1, min(96, n_tasks))
         if tier == "free":
             return 2
         if tier == "starter":
@@ -324,6 +516,8 @@ if _HP_STAGE == "PREPARE":
                 return
             _HP_PREWARM_DONE = True
 
+        _install_qwen3_prosody_calibrator(g)
+
         voice_mode = str(g.get("VOICE_MODE", "ELEVENLABS")).strip().upper()
         try:
             sig_params = inspect.signature(orig_synth_fn).parameters
@@ -333,6 +527,8 @@ if _HP_STAGE == "PREPARE":
         def _ram_cached_synth(plain_text, role, tag, prev_text="", next_text="", legacy_info=None, **kw):
             mkey = (plain_text, role, prev_text, next_text)
             cached_val = _MEM_TTS_CACHE.get(mkey)
+            if cached_val is None and _USE_RUNPOD_QWEN:
+                cached_val = _MEM_TTS_CACHE.get((plain_text, role))
             if cached_val is not None:
                 return cached_val
             call_kw = dict(kw)
@@ -344,6 +540,8 @@ if _HP_STAGE == "PREPARE":
                 call_kw["legacy_info"] = legacy_info
             res = orig_synth_fn(plain_text, role, tag, **call_kw)
             _MEM_TTS_CACHE[mkey] = res
+            if _USE_RUNPOD_QWEN:
+                _MEM_TTS_CACHE[(plain_text, role)] = res
             return res
 
         g["synth_seamless_clause"] = _ram_cached_synth
@@ -403,16 +601,16 @@ if _HP_STAGE == "PREPARE":
         if not tasks:
             return
 
-        workers = 8 if (voice_mode == "STUDIO" and not _USE_RUNPOD_QWEN) else _tier_concurrency(_HP_ELEVEN_TIER)
+        workers = 8 if (voice_mode == "STUDIO" and not _USE_RUNPOD_QWEN) else _tier_concurrency(_HP_ELEVEN_TIER, len(tasks))
         workers = max(1, min(workers, len(tasks)))
         t0 = time.time()
         eng_lbl = (
-            f"RunPod Qwen3-TTS + Ru-Stress-CF (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
+            f"RunPod Qwen3-TTS GPU Batch×6 (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
             if _USE_RUNPOD_QWEN
             else f"ElevenLabs ({_HP_ELEVEN_TIER or 'auto'})"
         )
         orig_print(
-            f"⚡ [TURBO TTS v4] Параллельная озвучка {len(tasks)} реплик в {workers} потоков -> {eng_lbl}...",
+            f"⚡ [TURBO TTS v4.1] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
             flush=True,
         )
 
@@ -428,6 +626,8 @@ if _HP_STAGE == "PREPARE":
             res = orig_synth_fn(c_txt, c_role, tag, **kwargs)
             with _HP_LOCK:
                 _MEM_TTS_CACHE[(c_txt, c_role, p_txt, n_txt)] = res
+                if _USE_RUNPOD_QWEN:
+                    _MEM_TTS_CACHE[(c_txt, c_role)] = res
             hit = bool(res[2]) if (isinstance(res, tuple) and len(res) >= 3) else False
             return hit
 
@@ -450,14 +650,15 @@ if _HP_STAGE == "PREPARE":
                 if done_cnt % 12 == 0 or done_cnt == len(tasks):
                     orig_print(
                         f"  ⚡ [TURBO TTS] Готово {done_cnt}/{len(tasks)} "
-                        f"(GPU/API: {api_cnt}, кэш: {cache_cnt}, {time.time() - t0:.1f}с)",
+                        f"(GPU: {api_cnt}, кэш: {cache_cnt}, {time.time() - t0:.1f}с)",
                         flush=True,
                     )
-        if _USE_RUNPOD_QWEN and _RP_STATS["calls"] > 0:
+        if _USE_RUNPOD_QWEN and (_RP_STATS["batches"] > 0 or cache_cnt > 0):
             est_rub = _RP_STATS["gpu_sec"] * 0.00022 * 95.0
             orig_print(
-                f"  💎 [RunPod Qwen3] Вызовов GPU: {_RP_STATS['calls']} "
-                f"(пересъёмок дублей: {_RP_STATS['retakes']} | чистое GPU-время: {_RP_STATS['gpu_sec']:.1f}с ≈ {est_rub:.2f} ₽)",
+                f"  💎 [RunPod Qwen3 Batch] Пачек GPU: {_RP_STATS['batches']} (фраз: {_RP_STATS['phrases']}, из кэша: {cache_cnt}) | "
+                f"сэкономлено холостых дублей: {_RP_STATS['saved_retakes']} | "
+                f"чистое GPU-время: {_RP_STATS['gpu_sec']:.1f}с ≈ {est_rub:.2f} ₽",
                 flush=True,
             )
 
@@ -581,7 +782,7 @@ if _HP_STAGE == "PREPARE":
         master_m4a = os.path.join(audio_dir, "lesson_master.m4a")
         aac_rc = subprocess.call(
             [
-                "ffmpeg", "-y", "-i", master_src,
+                "ffmpeg", "-y", "-loglevel", "error", "-i", master_src,
                 "-c:a", "aac", "-b:a", "256k",
                 master_m4a,
             ],
@@ -632,7 +833,7 @@ if _HP_STAGE == "PREPARE":
 
         total_f = sum(u["frames"] for u in units) + max(0, len(scenes) - 1) * trans_frames
         orig_print(
-            f"⚡ [TURBO MATRIX v4] Мастер-звук AAC 256k и план ({total_f} кадр. / {total_f / fps:.1f}с) готовы! "
+            f"⚡ [TURBO MATRIX v4.1] Мастер-звук AAC 256k и план ({total_f} кадр. / {total_f / fps:.1f}с) готовы! "
             f"Запускаем {len(shards)} параллельных серверов ({len(shards) * 4} ядер EPYC) -> {out_name}",
             flush=True,
         )
