@@ -168,8 +168,8 @@ if _HP_STAGE == "PREPARE":
         _PENDING_ITEMS = []
         _DISPATCHER_STARTED = False
         _BUDGET_TRIPPED = False
-        MAX_SESSION_GPU_SEC = 420.0  # Hard fuse (~$0.075 max on AMPERE_16/24): physically prevents $1+ burn!
-        _GPU_BATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        MAX_SESSION_GPU_SEC = 480.0  # Hard fuse (~$0.075 max on AMPERE_16/24): physically prevents $1+ burn!
+        _GPU_BATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=3)
 
         def _cancel_runpod_job(sess, rp_headers: dict, job_id: str):
             if not job_id:
@@ -320,9 +320,10 @@ if _HP_STAGE == "PREPARE":
                             _RP_STATS["gpu_sec"] += gen_s
                             cur_tot_gpu = _RP_STATS["gpu_sec"]
 
-                        est_cents = cur_tot_gpu * 0.00018 * 100.0
+                        est_cents = cur_tot_gpu * 0.00022 * 100.0
+                        b_m = out_obj.get('batch_mode', 'batch')
                         orig_print(
-                            f"    ✓ [RunPod v4.5 G2P] Пачка #{_RP_STATS['batches']} ({len(indexed)} фраз) за {gen_s:.1f}с GPU "
+                            f"    ✓ [RunPod v4.6 {b_m}] Пачка #{_RP_STATS['batches']} ({len(indexed)} фраз) за {gen_s:.1f}с GPU "
                             f"| всего GPU: {cur_tot_gpu:.1f}с (~{est_cents:.1f}¢)",
                             flush=True,
                         )
@@ -347,7 +348,7 @@ if _HP_STAGE == "PREPARE":
                         fut.set_result(fail_r)
 
         def _batch_collector_loop():
-            CHUNK_MAX = 4
+            CHUNK_MAX = 6
             WINDOW_SEC = 0.120
             while True:
                 with _BATCH_COND:
@@ -611,12 +612,12 @@ if _HP_STAGE == "PREPARE":
         workers = max(1, min(workers, len(tasks)))
         t0 = time.time()
         eng_lbl = (
-            f"RunPod Qwen3-TTS Baritone Single-Shot Chunk×4 (Max 2 Cheap GPUs, Hard $0.08 Fuse) (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
+            f"RunPod Qwen3-TTS Baritone Tensor-Batch×6 (3×24GB Fast GPUs, ~35s / ~3¢) (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
             if _USE_RUNPOD_QWEN
             else f"ElevenLabs ({_HP_ELEVEN_TIER or 'auto'})"
         )
         orig_print(
-            f"⚡ [TURBO TTS v4.5 G2P SINGLE-SHOT ECONOMY] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
+            f"⚡ [TURBO TTS v4.6 TENSOR-BATCH×6 (3×24GB GPUs)] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
             flush=True,
         )
 

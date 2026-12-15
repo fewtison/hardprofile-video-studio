@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: "1/3 • Потоковая озвучка Qwen3-TTS и таймлайн (RunPod Natural G2P v4.5)"
+    name: "1/3 • Потоковая озвучка Qwen3-TTS и таймлайн (RunPod Tensor-Batch v4.6)"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
