@@ -44,6 +44,22 @@ def main():
         os.remove(marker_path)
 
     os.makedirs("eleven_cache", exist_ok=True)
+    qwen_marker = os.path.join("eleven_cache", ".baritone_v42_ok")
+    if os.path.exists(qwen_marker):
+        for fn_old in os.listdir("eleven_cache"):
+            fp_old = os.path.join("eleven_cache", fn_old)
+            if os.path.isfile(fp_old):
+                try:
+                    os.remove(fp_old)
+                except Exception:
+                    pass
+    if os.path.isfile("Голос.m4a"):
+        try:
+            with open("Голос.m4a", "rb") as _chk:
+                if _chk.read(64).startswith(b"RUNPOD_QWEN3_BAKED_VOICE_CLONE"):
+                    os.remove("Голос.m4a")
+        except Exception:
+            pass
     for zname in sorted(glob.glob("eleven_cache*.zip")):
         try:
             with zipfile.ZipFile(zname, "r") as zf:
