@@ -25,7 +25,7 @@ def _build_transition_clip(args):
         if im_a.size != im_b.size:
             im_b = im_b.resize(im_a.size)
         cmd = [
-            "ffmpeg", "-y", "-loglevel", "error", "-nostats",
+            "ffmpeg", "-y",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-i", "-",
             "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
             "-bf", "0",
@@ -56,7 +56,7 @@ def _build_transition_clip(args):
     expr = f"A*(1-{s})+B*{s}"
     in_dur = f"{(trans_frames + 2) / float(fps):.4f}"
     cmd = [
-        "ffmpeg", "-y", "-loglevel", "error", "-nostats",
+        "ffmpeg", "-y",
         "-loop", "1", "-framerate", str(fps), "-t", in_dur, "-i", last_jpg,
         "-loop", "1", "-framerate", str(fps), "-t", in_dur, "-i", first_jpg,
         "-filter_complex", f"[0:v]format=rgb24[a];[1:v]format=rgb24[b];[a][b]blend=all_expr='{expr}',format=yuv420p",
@@ -142,7 +142,7 @@ def main():
         audio_args = ["-c:a", "aac", "-b:a", "256k"]
 
     subprocess.run([
-        "ffmpeg", "-y", "-loglevel", "error", "-nostats",
+        "ffmpeg", "-y",
         "-f", "concat", "-safe", "0", "-i", concat_txt,
         "-i", audio_in,
         "-c:v", "copy",

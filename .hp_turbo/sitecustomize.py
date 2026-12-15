@@ -1,5 +1,4 @@
 import ast
-import base64
 import builtins
 import concurrent.futures
 import inspect
@@ -20,13 +19,6 @@ _HP_PREWARM_DONE = False
 _HP_ELEVEN_TIER = os.environ.get("HP_ELEVEN_TIER", "").strip().lower()
 _MEM_TTS_CACHE = {}
 
-_RP_ENDPOINT_ID = os.environ.get("RUNPOD_ENDPOINT_ID", "").strip()
-_RP_API_KEY = os.environ.get("RUNPOD_API_KEY", "").strip()
-_USE_RUNPOD_QWEN = bool(_RP_ENDPOINT_ID and _RP_API_KEY)
-_RP_TAKE_COUNTS = {}
-_RP_STATS = {"batches": 0, "phrases": 0, "gpu_sec": 0.0, "retakes": 0, "saved_retakes": 0}
-
-
 def _find_system_chrome() -> str:
     env_c = os.environ.get("HP_SYSTEM_CHROME", "").strip()
     if env_c and os.path.exists(env_c):
@@ -39,7 +31,8 @@ def _find_system_chrome() -> str:
             return cand
     return ""
 
-
+# In PREPARE stage (Audio & Plan), stub playwright in sys.modules so ensure_env()
+# passes in 0.0001s without installing Playwright or booting headless Chrome!
 if _HP_STAGE == "PREPARE":
     if "playwright" not in sys.modules:
         _pw_pkg = types.ModuleType("playwright")
@@ -112,8 +105,9 @@ else:
         return mod
     builtins.__import__ = _hp_import
 
-
 if _HP_STAGE == "PREPARE":
+    # Thread-local persistent HTTP Keep-Alive Session so parallel ElevenLabs requests
+    # reuse open TLS 1.3 sockets without repeated handshakes
     try:
         import requests as _req_mod
         _tls_local = threading.local()
@@ -128,7 +122,7 @@ if _HP_STAGE == "PREPARE":
                     sess = _req_mod.Session()
                     try:
                         from requests.adapters import HTTPAdapter
-                        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
+                        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
                         sess.mount("https://", adapter)
                         sess.mount("http://", adapter)
                     except Exception:
@@ -136,272 +130,12 @@ if _HP_STAGE == "PREPARE":
                 _tls_local.session = sess
             return sess
 
-        class _SyntheticResp:
-            def __init__(self, status_code: int, json_data=None, content: bytes = b"", text: str = ""):
-                self.status_code = status_code
-                self._json = json_data
-                if content:
-                    self.content = content
-                elif json_data is not None:
-                    self.content = json.dumps(json_data, ensure_ascii=False).encode("utf-8")
-                else:
-                    self.content = text.encode("utf-8")
-                self.text = text or (json.dumps(json_data, ensure_ascii=False) if json_data is not None else "")
-                self.headers = {}
-
-            def json(self):
-                if self._json is not None:
-                    return self._json
-                return json.loads(self.content.decode("utf-8", "ignore"))
-
-            def raise_for_status(self):
-                if self.status_code >= 400:
-                    raise RuntimeError(f"HTTP {self.status_code}: {self.text[:250]}")
-
-        # ------------------------------------------------------------------
-        # DYNAMIC MICRO-BATCHING MULTIPLEXER FOR RUNPOD QWEN3-TTS
-        # Collects concurrent phrase requests arriving within 90ms window,
-        # sorts by text length for minimal GPU padding, and dispatches
-        # tensor-batched `texts: [...]` jobs (6 phrases/batch, up to 6 GPUs)
-        # ------------------------------------------------------------------
-        _BATCH_COND = threading.Condition()
-        _PENDING_ITEMS = []
-        _DISPATCHER_STARTED = False
-        _BUDGET_TRIPPED = False
-        MAX_SESSION_GPU_SEC = 480.0  # Hard fuse (~$0.075 max on AMPERE_16/24): physically prevents $1+ burn!
-        _GPU_BATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=3)
-
-        def _cancel_runpod_job(sess, rp_headers: dict, job_id: str):
-            if not job_id:
-                return
-            cancel_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/cancel/{job_id}"
-            try:
-                if sess is not None:
-                    sess.post(cancel_url, headers=rp_headers, timeout=8)
-                else:
-                    _orig_req_post(cancel_url, headers=rp_headers, timeout=8)
-            except Exception:
-                pass
-
-        def _purge_runpod_queue(sess, rp_headers: dict):
-            try:
-                purl = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/purge-queue"
-                if sess is not None:
-                    sess.post(purl, headers=rp_headers, json={}, timeout=8)
-                else:
-                    _orig_req_post(purl, headers=rp_headers, json={}, timeout=8)
-            except Exception:
-                pass
-
-        def _execute_runpod_batch(batch_items: list):
-            """Single-shot 4-phrase chunk (~12-22s on GPU). ZERO retry storm on slow chunks!"""
-            global _BUDGET_TRIPPED
-            sess = _get_thread_session()
-            rp_headers = {
-                "Authorization": f"Bearer {_RP_API_KEY}",
-                "Content-Type": "application/json",
-            }
-
-            with _HP_LOCK:
-                if _BUDGET_TRIPPED or _RP_STATS["gpu_sec"] > MAX_SESSION_GPU_SEC:
-                    _BUDGET_TRIPPED = True
-                    _purge_runpod_queue(sess, rp_headers)
-                    err_r = _SyntheticResp(402, text=f"Hard budget fuse tripped ({_RP_STATS['gpu_sec']:.0f}s > {MAX_SESSION_GPU_SEC:.0f}s)")
-                    for (_txt, _tk, fut) in batch_items:
-                        if not fut.done():
-                            fut.set_result(err_r)
-                    return
-
-            run_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/run"
-            indexed = list(enumerate(batch_items))
-            indexed.sort(key=lambda pair: len(pair[1][0]))
-            texts_payload = [pair[1][0] for pair in indexed]
-
-            payload = {
-                "input": {
-                    "mode": "tts",
-                    "texts": texts_payload,
-                    "take_idx": 0,
-                    "temperature": 0.40,
-                    "subtalker_temperature": 0.36,
-                    "top_p": 0.84,
-                    "output_format": "mp3_44100_192",
-                }
-            }
-
-            job_id = None
-            try:
-                r_sub = (
-                    sess.post(run_url, headers=rp_headers, json=payload, timeout=25)
-                    if sess is not None
-                    else _orig_req_post(run_url, headers=rp_headers, json=payload, timeout=25)
-                )
-                if r_sub.status_code != 200:
-                    err_resp = _SyntheticResp(r_sub.status_code, text=f"RunPod submit HTTP {r_sub.status_code}: {r_sub.text[:250]}")
-                    for _, (_, _, fut) in indexed:
-                        if not fut.done():
-                            fut.set_result(err_resp)
-                    return
-
-                sub_j = r_sub.json()
-                job_id = sub_j.get("id")
-                if not job_id:
-                    err_resp = _SyntheticResp(409, text=f"RunPod returned no job_id: {sub_j}")
-                    for _, (_, _, fut) in indexed:
-                        if not fut.done():
-                            fut.set_result(err_resp)
-                    return
-
-                status_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/status/{job_id}"
-                t_queue_start = time.time()
-                t_exec_start = None
-                poll_delay = 0.40
-
-                while True:
-                    now = time.time()
-                    if t_exec_start is None:
-                        if (now - t_queue_start) > 210.0:
-                            _cancel_runpod_job(sess, rp_headers, job_id)
-                            fail_r = _SyntheticResp(409, text="RunPod cold-start queue exceeded 210s (aborted without retry to protect balance)")
-                            for _, (_, _, fut) in indexed:
-                                if not fut.done():
-                                    fut.set_result(fail_r)
-                            return
-                    else:
-                        # 4 phrases * 1 candidate takes ~12-25s; 110s hard cap catches any stuck node WITHOUT retrying!
-                        if (now - t_exec_start) > 110.0:
-                            _cancel_runpod_job(sess, rp_headers, job_id)
-                            with _HP_LOCK:
-                                _RP_STATS["gpu_sec"] += (now - t_exec_start)
-                            fail_r = _SyntheticResp(409, text="RunPod 4-phrase chunk exceeded 110s (cancelled WITHOUT retry to protect balance)")
-                            for _, (_, _, fut) in indexed:
-                                if not fut.done():
-                                    fut.set_result(fail_r)
-                            return
-
-                    time.sleep(poll_delay)
-                    poll_delay = min(0.85, poll_delay * 1.10)
-                    r_st = (
-                        sess.get(status_url, headers=rp_headers, timeout=25)
-                        if sess is not None
-                        else _orig_req_get(status_url, headers=rp_headers, timeout=25)
-                    )
-                    if r_st.status_code >= 500 or r_st.status_code == 429:
-                        continue
-                    if r_st.status_code != 200:
-                        _cancel_runpod_job(sess, rp_headers, job_id)
-                        fail_r = _SyntheticResp(r_st.status_code, text=f"Status HTTP {r_st.status_code}: {r_st.text[:200]}")
-                        for _, (_, _, fut) in indexed:
-                            if not fut.done():
-                                fut.set_result(fail_r)
-                        return
-
-                    st_j = r_st.json()
-                    st = str(st_j.get("status", "")).upper()
-                    if st == "IN_PROGRESS" and t_exec_start is None:
-                        t_exec_start = time.time()
-                    elif st == "COMPLETED":
-                        out_obj = st_j.get("output") or {}
-                        b64_list = out_obj.get("audios_b64") or []
-                        if not b64_list and out_obj.get("audio_b64"):
-                            b64_list = [out_obj["audio_b64"]]
-
-                        if len(b64_list) != len(indexed):
-                            fail_r = _SyntheticResp(409, text=f"Chunk count mismatch ({len(b64_list)} != {len(indexed)})")
-                            for _, (_, _, fut) in indexed:
-                                if not fut.done():
-                                    fut.set_result(fail_r)
-                            return
-
-                        gen_s = float(out_obj.get("gen_sec", 0.0) or 0.0)
-                        with _HP_LOCK:
-                            _RP_STATS["batches"] += 1
-                            _RP_STATS["phrases"] += len(indexed)
-                            _RP_STATS["gpu_sec"] += gen_s
-                            cur_tot_gpu = _RP_STATS["gpu_sec"]
-
-                        est_cents = cur_tot_gpu * 0.00022 * 100.0
-                        b_m = out_obj.get('batch_mode', 'batch')
-                        orig_print(
-                            f"    ✓ [RunPod v4.6 {b_m}] Пачка #{_RP_STATS['batches']} ({len(indexed)} фраз) за {gen_s:.1f}с GPU "
-                            f"| всего GPU: {cur_tot_gpu:.1f}с (~{est_cents:.1f}¢)",
-                            flush=True,
-                        )
-
-                        for b64_aud, (_orig_i, (_txt, _tk, fut)) in zip(b64_list, indexed):
-                            raw_mp3 = base64.b64decode(b64_aud)
-                            if not fut.done():
-                                fut.set_result(_SyntheticResp(200, content=raw_mp3))
-                        return
-
-                    elif st in ("FAILED", "CANCELLED", "TIMED_OUT"):
-                        fail_r = _SyntheticResp(400, text=f"RunPod job {st} (no auto-retry): {str(st_j)[:240]}")
-                        for _, (_, _, fut) in indexed:
-                            if not fut.done():
-                                fut.set_result(fail_r)
-                        return
-            except Exception as exc:
-                _cancel_runpod_job(sess, rp_headers, job_id)
-                fail_r = _SyntheticResp(400, text=f"RunPod exception (no auto-retry): {str(exc)[:240]}")
-                for _, (_, _, fut) in indexed:
-                    if not fut.done():
-                        fut.set_result(fail_r)
-
-        def _batch_collector_loop():
-            CHUNK_MAX = 6
-            WINDOW_SEC = 0.120
-            while True:
-                with _BATCH_COND:
-                    while not _PENDING_ITEMS:
-                        _BATCH_COND.wait()
-                    t_deadline = time.time() + WINDOW_SEC
-                    while len(_PENDING_ITEMS) < 120:
-                        rem = t_deadline - time.time()
-                        if rem <= 0:
-                            break
-                        _BATCH_COND.wait(timeout=rem)
-
-                    snapshot = list(_PENDING_ITEMS)
-                    _PENDING_ITEMS.clear()
-
-                snapshot.sort(key=lambda x: len(x[0]))
-                for i in range(0, len(snapshot), CHUNK_MAX):
-                    chunk = snapshot[i : i + CHUNK_MAX]
-                    _GPU_BATCH_POOL.submit(_execute_runpod_batch, chunk)
-
-        def _enqueue_runpod_qwen_tts(text: str, take_idx: int) -> _SyntheticResp:
-            global _DISPATCHER_STARTED
-            fut = concurrent.futures.Future()
-            with _BATCH_COND:
-                if not _DISPATCHER_STARTED:
-                    _DISPATCHER_STARTED = True
-                    th = threading.Thread(target=_batch_collector_loop, daemon=True)
-                    th.start()
-                _PENDING_ITEMS.append((text, 0, fut))
-                _BATCH_COND.notify()
-            return fut.result(timeout=900.0)
-
         def _hp_req_get(url, *args, **kwargs):
             global _HP_ELEVEN_TIER
-            u_str = str(url)
-            if _USE_RUNPOD_QWEN and "api.elevenlabs.io" in u_str:
-                if "/user/subscription" in u_str:
-                    _HP_ELEVEN_TIER = "qwen3_runpod"
-                    return _SyntheticResp(200, {
-                        "tier": "qwen3_runpod (RunPod GPU Batch • Ru-Stress-CF)",
-                        "character_limit": 99999999,
-                        "character_count": 0,
-                    })
-                if "/voices" in u_str:
-                    return _SyntheticResp(200, {
-                        "voices": [{"voice_id": "qwen3_runpod_clone", "name": "Daniil_HP_Qwen3"}]
-                    })
-                return _SyntheticResp(200, {"ok": True})
-
             sess = _get_thread_session()
             resp = sess.get(url, *args, **kwargs) if sess is not None else _orig_req_get(url, *args, **kwargs)
             try:
-                if "/user/subscription" in u_str and resp.status_code == 200:
+                if "/user/subscription" in str(url) and resp.status_code == 200:
                     data = resp.json()
                     _HP_ELEVEN_TIER = str(data.get("tier", "")).strip().lower()
             except Exception:
@@ -409,37 +143,10 @@ if _HP_STAGE == "PREPARE":
             return resp
 
         def _hp_req_post(url, *args, **kwargs):
-            u_str = str(url)
-            if _USE_RUNPOD_QWEN and "api.elevenlabs.io" in u_str:
-                if "/voices/add" in u_str:
-                    return _SyntheticResp(200, {"voice_id": "qwen3_runpod_clone"})
-                if "/text-to-speech/" in u_str:
-                    body = kwargs.get("json")
-                    if not isinstance(body, dict):
-                        raw_d = kwargs.get("data")
-                        if isinstance(raw_d, (str, bytes)):
-                            try:
-                                body = json.loads(raw_d)
-                            except Exception:
-                                body = {}
-                        else:
-                            body = {}
-                    raw_text = str(body.get("text", "")).strip()
-                    if getattr(_tls_local, "last_tts_text", None) == raw_text:
-                        take_idx = int(getattr(_tls_local, "last_tts_take", 0)) + 1
-                    else:
-                        take_idx = 0
-                    _tls_local.last_tts_text = raw_text
-                    _tls_local.last_tts_take = take_idx
-                    return _enqueue_runpod_qwen_tts(raw_text, take_idx=take_idx)
-                return _SyntheticResp(200, {"ok": True})
-
             sess = _get_thread_session()
             return sess.post(url, *args, **kwargs) if sess is not None else _orig_req_post(url, *args, **kwargs)
 
         def _hp_req_delete(url, *args, **kwargs):
-            if _USE_RUNPOD_QWEN and "api.elevenlabs.io" in str(url):
-                return _SyntheticResp(200, {"ok": True})
             sess = _get_thread_session()
             if sess is not None:
                 return sess.delete(url, *args, **kwargs)
@@ -452,54 +159,7 @@ if _HP_STAGE == "PREPARE":
     except Exception:
         pass
 
-    def _install_qwen3_prosody_calibrator(g: dict):
-        """Handles BOTH tuple-returning inspect_prosody(wav,sr,txt)->(is_bad,diag) AND legacy has_prosody_anomaly!"""
-        if not _USE_RUNPOD_QWEN:
-            return
-        orig_inspect = g.get("inspect_prosody")
-        if not callable(orig_inspect) or getattr(orig_inspect, "_hp_qwen3_v44", False):
-            return
-
-        import numpy as np
-
-        def _check_true_catastrophe(wav, sr) -> bool:
-            try:
-                arr = np.asarray(wav, dtype=np.float32).squeeze()
-                if arr.ndim > 1:
-                    arr = arr.mean(axis=1)
-                dur = len(arr) / float(max(1, sr))
-                peak = float(np.max(np.abs(arr))) if len(arr) else 0.0
-                return (dur < 0.32) or (peak < 0.010)
-            except Exception:
-                return False
-
-        def _qwen3_inspect_v44(wav, sr, plain_text="", *args, **kwargs):
-            res = orig_inspect(wav, sr, plain_text, *args, **kwargs)
-            # Case 1: v16.2 tuple signature `(is_bad, diag)` used in hardprofile_alisa_n8_lesson2_v4.py!
-            if isinstance(res, tuple) and len(res) == 2:
-                orig_bad, diag = res
-                if not orig_bad:
-                    return res
-                if _check_true_catastrophe(wav, sr):
-                    return res
-                with _HP_LOCK:
-                    _RP_STATS["saved_retakes"] += 1
-                return (False, diag)
-            return res
-
-        _qwen3_inspect_v44._hp_qwen3_v44 = True
-        g["inspect_prosody"] = _qwen3_inspect_v44
-
-        orig_has_anom = g.get("has_prosody_anomaly")
-        if callable(orig_has_anom):
-            def _qwen3_has_anom_v44(info, *args, **kwargs):
-                return False
-            g["has_prosody_anomaly"] = _qwen3_has_anom_v44
-
-    def _tier_concurrency(tier: str, n_tasks: int) -> int:
-        if _USE_RUNPOD_QWEN or "qwen3_runpod" in tier:
-            # Launch all uncached tasks simultaneously so the 90ms Batch Multiplexer sees the full wave at once!
-            return max(1, min(128, n_tasks))
+    def _tier_concurrency(tier: str) -> int:
         if tier == "free":
             return 2
         if tier == "starter":
@@ -523,19 +183,16 @@ if _HP_STAGE == "PREPARE":
                 return
             _HP_PREWARM_DONE = True
 
-        _install_qwen3_prosody_calibrator(g)
-
         voice_mode = str(g.get("VOICE_MODE", "ELEVENLABS")).strip().upper()
         try:
             sig_params = inspect.signature(orig_synth_fn).parameters
         except Exception:
             sig_params = {}
 
+        # Wrap synth_seamless_clause with in-memory RAM cache so Step 2 sequential pass returns in <1ms
         def _ram_cached_synth(plain_text, role, tag, prev_text="", next_text="", legacy_info=None, **kw):
             mkey = (plain_text, role, prev_text, next_text)
             cached_val = _MEM_TTS_CACHE.get(mkey)
-            if cached_val is None and _USE_RUNPOD_QWEN:
-                cached_val = _MEM_TTS_CACHE.get((plain_text, role))
             if cached_val is not None:
                 return cached_val
             call_kw = dict(kw)
@@ -547,8 +204,6 @@ if _HP_STAGE == "PREPARE":
                 call_kw["legacy_info"] = legacy_info
             res = orig_synth_fn(plain_text, role, tag, **call_kw)
             _MEM_TTS_CACHE[mkey] = res
-            if _USE_RUNPOD_QWEN:
-                _MEM_TTS_CACHE[(plain_text, role)] = res
             return res
 
         g["synth_seamless_clause"] = _ram_cached_synth
@@ -608,16 +263,12 @@ if _HP_STAGE == "PREPARE":
         if not tasks:
             return
 
-        workers = 8 if (voice_mode == "STUDIO" and not _USE_RUNPOD_QWEN) else _tier_concurrency(_HP_ELEVEN_TIER, len(tasks))
+        workers = 8 if voice_mode == "STUDIO" else _tier_concurrency(_HP_ELEVEN_TIER)
         workers = max(1, min(workers, len(tasks)))
         t0 = time.time()
-        eng_lbl = (
-            f"RunPod Qwen3-TTS Baritone Tensor-Batch×6 (3×24GB Fast GPUs, ~35s / ~3¢) (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
-            if _USE_RUNPOD_QWEN
-            else f"ElevenLabs ({_HP_ELEVEN_TIER or 'auto'})"
-        )
         orig_print(
-            f"⚡ [TURBO TTS v4.6 TENSOR-BATCH×6 (3×24GB GPUs)] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
+            f"⚡ [TURBO TTS v3] Параллельная озвучка {len(tasks)} реплик в {workers} потоков Keep-Alive "
+            f"(тариф: {_HP_ELEVEN_TIER or 'auto'})...",
             flush=True,
         )
 
@@ -633,8 +284,6 @@ if _HP_STAGE == "PREPARE":
             res = orig_synth_fn(c_txt, c_role, tag, **kwargs)
             with _HP_LOCK:
                 _MEM_TTS_CACHE[(c_txt, c_role, p_txt, n_txt)] = res
-                if _USE_RUNPOD_QWEN:
-                    _MEM_TTS_CACHE[(c_txt, c_role)] = res
             hit = bool(res[2]) if (isinstance(res, tuple) and len(res) >= 3) else False
             return hit
 
@@ -654,20 +303,12 @@ if _HP_STAGE == "PREPARE":
                 except Exception as exc:
                     done_cnt += 1
                     orig_print(f"  ⚠️ [TURBO TTS] Досинтез фразы в основном цикле ({exc})", flush=True)
-                if done_cnt % 5 == 0 or done_cnt == len(tasks):
+                if done_cnt % 12 == 0 or done_cnt == len(tasks):
                     orig_print(
                         f"  ⚡ [TURBO TTS] Готово {done_cnt}/{len(tasks)} "
-                        f"(GPU: {api_cnt}, кэш: {cache_cnt}, {time.time() - t0:.1f}с)",
+                        f"(API: {api_cnt}, кэш: {cache_cnt}, {time.time() - t0:.1f}с)",
                         flush=True,
                     )
-        if _USE_RUNPOD_QWEN and (_RP_STATS["batches"] > 0 or cache_cnt > 0):
-            est_rub = _RP_STATS["gpu_sec"] * 0.00022 * 95.0
-            orig_print(
-                f"  💎 [RunPod Qwen3 Batch] Пачек GPU: {_RP_STATS['batches']} (фраз: {_RP_STATS['phrases']}, из кэша: {cache_cnt}) | "
-                f"сэкономлено холостых дублей: {_RP_STATS['saved_retakes']} | "
-                f"чистое GPU-время: {_RP_STATS['gpu_sec']:.1f}с ≈ {est_rub:.2f} ₽",
-                flush=True,
-            )
 
     orig_print = builtins.print
     def _hp_print(*args, **kwargs):
@@ -781,15 +422,17 @@ if _HP_STAGE == "PREPARE":
         shutil.copyfile(board_src, os.path.join(plan_dir, "board.html"))
         shutil.copyfile(job_json_path, os.path.join(plan_dir, "render_job.json"))
 
+        # Bundle worker & mux scripts right inside _hp_plan so Jobs 2 & 3 skip git checkout!
         for helper_fn in ("stage2_shard.py", "stage3_mux.py", "sitecustomize.py"):
             h_src = os.path.join(turbo_src_dir, helper_fn)
             if os.path.isfile(h_src):
                 shutil.copyfile(h_src, os.path.join(plan_dir, helper_fn))
 
+        # Pre-encode AAC 256k M4A right here (~12 MB vs 45+ MB WAV) so Job 3 uses instant -c:a copy!
         master_m4a = os.path.join(audio_dir, "lesson_master.m4a")
         aac_rc = subprocess.call(
             [
-                "ffmpeg", "-y", "-loglevel", "error", "-i", master_src,
+                "ffmpeg", "-y", "-i", master_src,
                 "-c:a", "aac", "-b:a", "256k",
                 master_m4a,
             ],
@@ -818,6 +461,7 @@ if _HP_STAGE == "PREPARE":
                 weights.append(w)
                 u_idx += 1
 
+        # Scale up to 18 parallel 4-vCPU public servers = 72 vCPUs simultaneously!
         target_shards = min(18, max(1, len(units)))
         shards = _build_balanced_shards(weights, target_shards)
 
@@ -840,58 +484,13 @@ if _HP_STAGE == "PREPARE":
 
         total_f = sum(u["frames"] for u in units) + max(0, len(scenes) - 1) * trans_frames
         orig_print(
-            f"⚡ [TURBO MATRIX v4.1] Мастер-звук AAC 256k и план ({total_f} кадр. / {total_f / fps:.1f}с) готовы! "
+            f"⚡ [TURBO MATRIX v3] Мастер-звук AAC 256k и план ({total_f} кадр. / {total_f / fps:.1f}с) готовы! "
             f"Запускаем {len(shards)} параллельных серверов ({len(shards) * 4} ядер EPYC) -> {out_name}",
             flush=True,
         )
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)
-
-
-    # Intercept Step 3/4 ffmpeg DAW mastering in v16.2 scripts:
-    # Replace ElevenLabs' bass-cutting / nasal-boosting EQ with warm chest-baritone mastering!
-    if _USE_RUNPOD_QWEN:
-        _orig_sub_run = subprocess.run
-        _orig_sub_call = subprocess.call
-
-        def _rewrite_eleven_eq_cmd(cmd):
-            if not isinstance(cmd, (list, tuple)) or len(cmd) < 4:
-                return cmd
-            exe = os.path.basename(str(cmd[0])).lower()
-            if "ffmpeg" not in exe:
-                return cmd
-            new_cmd = list(cmd)
-            for idx_c in range(len(new_cmd) - 1):
-                if str(new_cmd[idx_c]) in ("-af", "-filter:a"):
-                    af_str = str(new_cmd[idx_c + 1])
-                    if any(tok in af_str for tok in ("highpass", "equalizer", "treble", "acompressor", "loudnorm", "dynaudnorm")):
-                        new_cmd[idx_c + 1] = (
-                            "highpass=f=32,"
-                            "equalizer=f=112:t=q:w=1.05:g=2.0,"
-                            "equalizer=f=3400:t=q:w=1.4:g=-1.2,"
-                            "alimiter=limit=0.93"
-                        )
-            return new_cmd
-
-        def _hp_sub_run(*popenargs, **kwargs):
-            if popenargs:
-                popenargs = (_rewrite_eleven_eq_cmd(popenargs[0]),) + popenargs[1:]
-            elif "args" in kwargs:
-                kwargs = dict(kwargs)
-                kwargs["args"] = _rewrite_eleven_eq_cmd(kwargs["args"])
-            return _orig_sub_run(*popenargs, **kwargs)
-
-        def _hp_sub_call(*popenargs, **kwargs):
-            if popenargs:
-                popenargs = (_rewrite_eleven_eq_cmd(popenargs[0]),) + popenargs[1:]
-            elif "args" in kwargs:
-                kwargs = dict(kwargs)
-                kwargs["args"] = _rewrite_eleven_eq_cmd(kwargs["args"])
-            return _orig_sub_call(*popenargs, **kwargs)
-
-        subprocess.run = _hp_sub_run
-        subprocess.call = _hp_sub_call
 
     _orig_popen = subprocess.Popen
     class _HpPopen(_orig_popen):

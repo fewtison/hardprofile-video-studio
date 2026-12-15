@@ -3,12 +3,10 @@ import json
 import os
 import pathlib
 import shutil
-import signal
 import subprocess
 import sys
 import threading
 import time
-
 
 def _locate_file(root_dir: str, filename: str) -> str:
     direct = os.path.join(root_dir, filename)
@@ -18,7 +16,6 @@ def _locate_file(root_dir: str, filename: str) -> str:
         if filename in files:
             return os.path.join(r, filename)
     raise FileNotFoundError(f"Не найден файл {filename} внутри {root_dir}")
-
 
 def _jpeg_dimensions(data: bytes) -> tuple:
     n = len(data)
@@ -50,7 +47,6 @@ def _jpeg_dimensions(data: bytes) -> tuple:
             break
         i += seg_len
     return (0, 0)
-
 
 def _split_local_workers(weights: list, max_w: int) -> list:
     n = len(weights)
@@ -86,7 +82,6 @@ def _split_local_workers(weights: list, max_w: int) -> list:
     out.reverse()
     return out
 
-
 def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int, u_start: int, u_end: int):
     script_dir = os.path.dirname(os.path.abspath(__file__))
     if script_dir not in sys.path:
@@ -95,40 +90,6 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         import sitecustomize as _sc  # noqa: F401
     except Exception:
         pass
-
-    # Internal per-step watchdog: prevents infinite hangs on CDP, page.evaluate, MathJax CDN, or Chrome!
-    hb = {
-        "ts": time.time(),
-        "limit": 45.0,
-        "desc": "инициализация Playwright",
-        "done": False,
-        "js_errors": [],
-    }
-
-    def _touch(desc: str, limit: float = 40.0):
-        hb["ts"] = time.time()
-        hb["limit"] = limit
-        hb["desc"] = desc
-
-    def _watchdog_daemon():
-        while not hb["done"]:
-            time.sleep(1.5)
-            if hb["done"]:
-                return
-            age = time.time() - hb["ts"]
-            if age > hb["limit"]:
-                js_tail = "; ".join(hb["js_errors"][-3:]) if hb["js_errors"] else "нет"
-                print(
-                    f"\n⏱️ [WATCHDOG Сервер #{shard_id+1} • Ядро {worker_id+1}] "
-                    f"Превышен лимит {hb['limit']:.0f}с на шаге «{hb['desc']}» (JS ошибки: {js_tail})!",
-                    flush=True,
-                )
-                sys.stdout.flush()
-                sys.stderr.flush()
-                os._exit(86)
-
-    wd_thread = threading.Thread(target=_watchdog_daemon, daemon=True)
-    wd_thread.start()
 
     from playwright.sync_api import sync_playwright
 
@@ -143,25 +104,6 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
     scenes = job["scenes"]
     action_meta = job["action_meta"]
 
-    # Check if all assigned units are already rendered (on partial retry)
-    pending_check = []
-    for u in units:
-        u_idx = int(u["u_idx"])
-        s_i = int(u["s_i"])
-        a_i = int(u["a_i"])
-        acts = scenes[s_i].get("actions", [])
-        seg_p = os.path.join(out_dir, f"seg_u{u_idx:04d}.mp4")
-        ok = os.path.isfile(seg_p) and os.path.getsize(seg_p) > 1024
-        if ok and a_i == 0 and not os.path.isfile(os.path.join(out_dir, f"first_{s_i:02d}.jpg")):
-            ok = False
-        if ok and acts and a_i == len(acts) - 1 and not os.path.isfile(os.path.join(out_dir, f"last_{s_i:02d}.jpg")):
-            ok = False
-        if not ok:
-            pending_check.append(u_idx)
-    if not pending_check:
-        hb["done"] = True
-        return
-
     act_offsets = [0]
     frame_offsets = [0]
     for s_i, sc in enumerate(scenes):
@@ -172,12 +114,10 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
     board_path = os.path.abspath(_locate_file(plan_dir, "board.html"))
     board_url = pathlib.Path(board_path).as_uri()
 
-    # -loglevel error -nostats + file stderr completely eliminates 64KB OS pipe buffer deadlocks!
     x264_cmd_base = [
-        "ffmpeg", "-y", "-loglevel", "error", "-nostats",
+        "ffmpeg", "-y",
         "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-i", "-",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
-        "-threads", "2",
+        "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
         "-bf", "0",
         "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
         "-r", str(fps), "-video_track_timescale", "15360",
@@ -188,7 +128,6 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         "--no-sandbox",
         "--disable-setuid-sandbox",
         "--disable-dev-shm-usage",
-        "--disable-gpu",
         "--disable-background-timer-throttling",
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
@@ -199,35 +138,24 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
     ]
 
     with sync_playwright() as p:
-        _touch("запуск headless Chrome", limit=60.0)
         try:
-            browser = p.chromium.launch(args=launch_args, timeout=30000)
+            browser = p.chromium.launch(args=launch_args)
         except Exception:
-            _touch("доустановка браузера Chromium", limit=120.0)
-            subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True, timeout=95)
-            browser = p.chromium.launch(args=launch_args, timeout=30000)
+            subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
+            if shutil.which("sudo"):
+                subprocess.run(["sudo", sys.executable, "-m", "playwright", "install-deps", "chromium"], check=False)
+            browser = p.chromium.launch(args=launch_args)
 
-        page = None
+        page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
         for attempt in range(3):
-            _touch(f"загрузка board.html и MathJax (попытка {attempt+1}/3)", limit=28.0)
             try:
-                if page is not None:
-                    try:
-                        page.close()
-                    except Exception:
-                        pass
-                page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
-                page.set_default_timeout(22000)
-                page.set_default_navigation_timeout(22000)
-                page.on("pageerror", lambda err: hb["js_errors"].append(str(err)))
-                page.goto(board_url, wait_until="domcontentloaded", timeout=20000)
-                page.wait_for_function("window.__BOARD_READY__ === true", timeout=20000)
+                page.goto(board_url, wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_function("window.__BOARD_READY__ === true", timeout=45000)
                 break
             except Exception:
                 if attempt == 2:
-                    hb["done"] = True
                     raise
-                time.sleep(0.8)
+                time.sleep(1.0)
 
         cdp = None
         cdp_mode = 0  # 0=verify_first_frame, 1=fast_cdp_verified, -1=playwright_fallback
@@ -235,21 +163,6 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
             cdp = page.context.new_cdp_session(page)
         except Exception:
             cdp_mode = -1
-
-        def set_frame_state(prog: float, e_val: float, gf: int):
-            if cdp is not None and cdp_mode == 1:
-                try:
-                    cdp.send("Runtime.evaluate", {
-                        "expression": f"window.setVoiceEnergy({e_val:.5f},{gf});window.setActionProgress({prog:.6f});",
-                        "returnByValue": False,
-                    })
-                    return
-                except Exception:
-                    pass
-            page.evaluate(
-                "([pr, ev, gf]) => { window.setVoiceEnergy(ev, gf); window.setActionProgress(pr); }",
-                [prog, e_val, gf],
-            )
 
         def grab_jpeg(qual: int) -> bytes:
             nonlocal cdp_mode
@@ -264,12 +177,12 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                     if cdp_mode == 0:
                         if _jpeg_dimensions(raw) != (1920, 1080):
                             cdp_mode = -1
-                            return page.screenshot(type="jpeg", quality=qual, timeout=15000)
+                            return page.screenshot(type="jpeg", quality=qual)
                         cdp_mode = 1
                     return raw
                 except Exception:
                     cdp_mode = -1
-            return page.screenshot(type="jpeg", quality=qual, timeout=15000)
+            return page.screenshot(type="jpeg", quality=qual)
 
         cur_scene_idx = None
 
@@ -281,20 +194,9 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
             acts = sc.get("actions", [])
             if not acts:
                 continue
-
-            seg_path = os.path.join(out_dir, f"seg_u{u_idx:04d}.mp4")
-            unit_already_ok = os.path.isfile(seg_path) and os.path.getsize(seg_path) > 1024
-            if unit_already_ok and a_i == 0 and not os.path.isfile(os.path.join(out_dir, f"first_{s_i:02d}.jpg")):
-                unit_already_ok = False
-            if unit_already_ok and a_i == len(acts) - 1 and not os.path.isfile(os.path.join(out_dir, f"last_{s_i:02d}.jpg")):
-                unit_already_ok = False
-            if unit_already_ok:
-                continue
-
             is_bumper = str(sc.get("type", "")).endswith("_bumper")
 
             if cur_scene_idx != s_i:
-                _touch(f"initScene (сцена {s_i+1})", limit=25.0)
                 pct0 = 100.0 if sc.get("type") == "outro_bumper" else (act_offsets[s_i] / max(1, total_acts)) * 100.0
                 page.evaluate("([sc, pct]) => window.initScene(sc, pct)", [sc, pct0])
                 cur_scene_idx = s_i
@@ -303,7 +205,6 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                     ff_done_a = act_offsets[s_i]
                     ff_gf = frame_offsets[s_i]
                     for prev_a in range(a_i):
-                        _touch(f"промотка сцены {s_i+1} к шагу {a_i+1}", limit=25.0)
                         if not is_bumper:
                             ff_done_a += 1
                         prev_pct = 100.0 if sc.get("type") == "outro_bumper" else (ff_done_a / max(1, total_acts)) * 100.0
@@ -344,143 +245,71 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
             act_payload["b1_end_ratio"] = min(0.68, float(m["b1_end"]) * scale_act)
             act_payload["b2_start_ratio"] = min(0.82, float(m["b2_start"]) * scale_act)
 
-            _touch(f"prepareAction + аудит границ (сцена {s_i+1}, шаг {a_i+1})", limit=25.0)
             page.evaluate("([a, pct]) => window.prepareAction(a, pct)", [act_payload, pct])
             bounds = page.evaluate("() => window.auditViewportBounds()")
             if bounds.get("maxBottom", 0) > 1076 and not is_bumper:
-                hb["done"] = True
-                raise RuntimeError(
-                    f"Выход за нижнюю границу 1080p: {bounds['maxBottom']}px (сцена {s_i+1}, шаг {a_i+1})!"
-                )
+                raise RuntimeError(f"Выход за нижнюю границу 1080p: {bounds['maxBottom']}px (сцена {s_i+1}, шаг {a_i+1})!")
 
-            tmp_seg_path = os.path.join(out_dir, f"_tmp_seg_u{u_idx:04d}.mp4")
-            err_log_path = os.path.join(out_dir, f"seg_u{u_idx:04d}.err")
-            err_f = open(err_log_path, "wb")
+            seg_path = os.path.join(out_dir, f"seg_u{u_idx:04d}.mp4")
             ff_proc = subprocess.Popen(
-                x264_cmd_base + [tmp_seg_path],
+                x264_cmd_base + [seg_path],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=err_f,
+                stderr=subprocess.PIPE,
             )
 
-            try:
-                last_still = None
-                for f_i in range(active_f):
-                    if (f_i & 15) == 0:
-                        _touch(f"сцена {s_i+1} шаг {a_i+1} (кадр {f_i}/{active_f})", limit=25.0)
-                    global_f += 1
-                    prog = (f_i + 1) / float(active_f)
-                    e_val = energies[f_i] if f_i < len(energies) else 0.0
-                    set_frame_state(prog, e_val, global_f)
-                    jpg_bytes = grab_jpeg(86)
-                    if a_i == 0 and f_i == 0:
-                        with open(os.path.join(out_dir, f"first_{s_i:02d}.jpg"), "wb") as fj:
-                            fj.write(jpg_bytes)
-                    last_still = jpg_bytes
-                    ff_proc.stdin.write(jpg_bytes)
+            last_still = None
+            for f_i in range(active_f):
+                global_f += 1
+                prog = (f_i + 1) / float(active_f)
+                e_val = energies[f_i] if f_i < len(energies) else 0.0
+                page.evaluate(
+                    "([pr, ev, gf]) => { window.setVoiceEnergy(ev, gf); window.setActionProgress(pr); }",
+                    [prog, e_val, global_f],
+                )
+                jpg_bytes = grab_jpeg(94)
+                if a_i == 0 and f_i == 0:
+                    with open(os.path.join(out_dir, f"first_{s_i:02d}.jpg"), "wb") as fj:
+                        fj.write(jpg_bytes)
+                last_still = jpg_bytes
+                ff_proc.stdin.write(jpg_bytes)
 
-                _touch(f"финализация хвоста сцены {s_i+1} шага {a_i+1}", limit=25.0)
-                tail_frames = total_f - active_f
-                decay_n = min(4, max(0, tail_frames))
-                for _ in range(decay_n):
+            tail_frames = total_f - active_f
+            decay_n = min(4, max(0, tail_frames))
+            for _ in range(decay_n):
+                global_f += 1
+                page.evaluate(
+                    "([gf]) => { window.setVoiceEnergy(0.0, gf); window.setActionProgress(1.0); }",
+                    [global_f],
+                )
+                last_still = grab_jpeg(95)
+                ff_proc.stdin.write(last_still)
+
+            rem_still = tail_frames - decay_n
+            if rem_still > 0:
+                page.evaluate(
+                    "([gf]) => { window.setVoiceEnergy(0.0, gf); window.setActionProgress(1.0); }",
+                    [global_f + 1],
+                )
+                last_still = grab_jpeg(96)
+                for _ in range(rem_still):
                     global_f += 1
-                    set_frame_state(1.0, 0.0, global_f)
-                    last_still = grab_jpeg(91)
                     ff_proc.stdin.write(last_still)
 
-                rem_still = tail_frames - decay_n
-                if rem_still > 0:
-                    set_frame_state(1.0, 0.0, global_f + 1)
-                    last_still = grab_jpeg(92)
-                    for _ in range(rem_still):
-                        global_f += 1
-                        ff_proc.stdin.write(last_still)
+            if a_i == len(acts) - 1 and last_still is not None:
+                with open(os.path.join(out_dir, f"last_{s_i:02d}.jpg"), "wb") as lj:
+                    lj.write(last_still)
 
-                if a_i == len(acts) - 1 and last_still is not None:
-                    with open(os.path.join(out_dir, f"last_{s_i:02d}.jpg"), "wb") as lj:
-                        lj.write(last_still)
-
-                ff_proc.stdin.close()
-                ff_proc.wait(timeout=30)
-            finally:
-                try:
-                    err_f.close()
-                except Exception:
-                    pass
-                if ff_proc.poll() is None:
-                    try:
-                        ff_proc.kill()
-                    except Exception:
-                        pass
-
+            ff_proc.stdin.close()
+            err_out = ff_proc.stderr.read()
+            ff_proc.wait()
             if ff_proc.returncode != 0:
-                err_txt = ""
-                if os.path.isfile(err_log_path):
-                    err_txt = open(err_log_path, "r", encoding="utf-8", errors="ignore").read()[-350:]
-                hb["done"] = True
-                raise RuntimeError(f"FFmpeg x264 error on seg_u{u_idx:04d}: {err_txt}")
-
-            if os.path.isfile(err_log_path):
-                try:
-                    os.remove(err_log_path)
-                except Exception:
-                    pass
-            os.replace(tmp_seg_path, seg_path)
+                raise RuntimeError(f"FFmpeg x264 error on seg_u{u_idx:04d}: {err_out.decode('utf-8', 'ignore')[-300:]}")
 
             lbl = sc.get("type", "SCENE").upper() if is_bumper else f"Такт {done_a:02d}/{total_acts}"
             print(f"  ✓ [Сервер #{shard_id+1} • Ядро {worker_id+1}] Сцена {s_i+1} • {lbl} ({total_f} кадр.)", flush=True)
 
-        hb["done"] = True
-        try:
-            browser.close()
-        except Exception:
-            pass
-
-
-def _kill_proc_group(pr: subprocess.Popen):
-    if pr is None:
-        return
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(pr.pid, signal.SIGKILL)
-        else:
-            pr.kill()
-    except Exception:
-        try:
-            pr.kill()
-        except Exception:
-            pass
-
-
-def _spawn_worker_proc(plan_dir: str, out_dir: str, shard_id: int, w_i: int, u_a: int, u_b: int, env: dict):
-    kw = {}
-    if hasattr(os, "killpg"):
-        kw["start_new_session"] = True
-    pr = subprocess.Popen(
-        [
-            sys.executable, "-u", os.path.abspath(__file__),
-            "--worker", plan_dir, out_dir,
-            str(shard_id), str(w_i),
-            str(u_a), str(u_b),
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=env,
-        **kw,
-    )
-
-    def _pump(pipe):
-        try:
-            for ln in pipe:
-                print(ln, end="", flush=True)
-        except Exception:
-            pass
-
-    th = threading.Thread(target=_pump, args=(pr.stdout,), daemon=True)
-    th.start()
-    return pr, th
-
+        browser.close()
 
 def main():
     if len(sys.argv) >= 8 and sys.argv[1] == "--worker":
@@ -518,60 +347,40 @@ def main():
     old_pp = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = f"{script_dir}:{old_pp}" if old_pp else script_dir
 
-    slots = []
+    procs = []
+    threads = []
+    def _pump(pipe):
+        for ln in pipe:
+            print(ln, end="", flush=True)
+
     for w_i, (rel_a, rel_b) in enumerate(sub_slices):
-        ua, ub = u0 + rel_a, u0 + rel_b
-        pr, th = _spawn_worker_proc(plan_dir, out_dir, shard_id, w_i, ua, ub, env)
-        slots.append({"w_i": w_i, "ua": ua, "ub": ub, "pr": pr, "th": th, "retries": 0, "done": False})
+        pr = subprocess.Popen(
+            [
+                sys.executable, "-u", os.path.abspath(__file__),
+                "--worker", plan_dir, out_dir,
+                str(shard_id), str(w_i),
+                str(u0 + rel_a), str(u0 + rel_b),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+        )
+        procs.append(pr)
+        th = threading.Thread(target=_pump, args=(pr.stdout,), daemon=True)
+        th.start()
+        threads.append(th)
 
-    # Supervisor loop with instant fail-fast on deterministic errors & 1 auto-retry on watchdog code 86
-    HARD_SHARD_TIMEOUT = 230.0
-    while True:
-        all_done = True
-        for sl in slots:
-            if sl["done"]:
-                continue
-            rc = sl["pr"].poll()
-            if rc is None:
-                all_done = False
-                continue
+    for pr in procs:
+        pr.wait()
+    for th in threads:
+        th.join(timeout=2.0)
 
-            _kill_proc_group(sl["pr"])
-            sl["th"].join(timeout=1.5)
-
-            if rc == 0:
-                sl["done"] = True
-            elif rc == 86 and sl["retries"] < 1:
-                sl["retries"] += 1
-                print(
-                    f"🔄 [Авто-перезапуск Сервер #{shard_id+1}] Ядро #{sl['w_i']+1} перезапущено с места зависания...",
-                    flush=True,
-                )
-                pr_new, th_new = _spawn_worker_proc(plan_dir, out_dir, shard_id, sl["w_i"], sl["ua"], sl["ub"], env)
-                sl["pr"], sl["th"] = pr_new, th_new
-                all_done = False
-            else:
-                # Deterministic error (e.g. 1080p overflow) or 2nd watchdog hang -> abort all sibling workers NOW!
-                for other in slots:
-                    if not other["done"]:
-                        _kill_proc_group(other["pr"])
-                raise SystemExit(f"❌ Сбой воркера #{sl['w_i']+1} на сервере #{shard_id+1} (код {rc})")
-
-        if all_done:
-            break
-
-        if (time.time() - t0) > HARD_SHARD_TIMEOUT:
-            for other in slots:
-                if not other["done"]:
-                    _kill_proc_group(other["pr"])
-            raise SystemExit(
-                f"❌ Превышен жёсткий лимит времени шарда #{shard_id+1} ({HARD_SHARD_TIMEOUT:.0f}с) — принудительная остановка!"
-            )
-
-        time.sleep(0.4)
+    for w_i, pr in enumerate(procs):
+        if pr.returncode != 0:
+            raise SystemExit(f"❌ Сбой воркера #{w_i+1} на сервере #{shard_id+1} (код {pr.returncode})")
 
     print(f"🔥 [Сервер #{shard_id+1}] Готов за {time.time() - t0:.1f}с!", flush=True)
-
 
 if __name__ == "__main__":
     main()
