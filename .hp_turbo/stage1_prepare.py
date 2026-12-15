@@ -42,6 +42,8 @@ def main():
             shutil.rmtree(d)
     if os.path.exists(marker_path):
         os.remove(marker_path)
+    if os.path.exists(".hp_cache_dirty"):
+        os.remove(".hp_cache_dirty")
 
     os.makedirs("eleven_cache", exist_ok=True)
     qwen_marker = os.path.join("eleven_cache", ".baritone_v42_ok")
@@ -90,9 +92,13 @@ def main():
     env["HP_AUDIO_DIR"] = audio_dir
     env["HP_PREP_MARKER"] = marker_path
 
+    before_files = set(os.listdir("eleven_cache")) if os.path.isdir("eleven_cache") else set()
     rc = subprocess.call([sys.executable, "-u", "active_job.py"], env=env)
     if rc != 0:
         raise SystemExit(rc)
+    after_files = set(os.listdir("eleven_cache")) if os.path.isdir("eleven_cache") else set()
+    if after_files - before_files:
+        open(".hp_cache_dirty", "w", encoding="utf-8").write(str(len(after_files - before_files)))
 
     _prune_eleven_cache("eleven_cache")
 

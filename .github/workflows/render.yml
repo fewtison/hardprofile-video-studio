@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: "1/3 • Озвучка ElevenLabs и таймлайн (Turbo TTS v3.3)"
+    name: "1/3 • Озвучка ElevenLabs и таймлайн (Turbo TTS v3.4)"
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     outputs:
@@ -43,7 +43,12 @@ jobs:
             rm -rf "$HOME/.hp_prep_venv"
             HP_PY=$(ls -1d /opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3 2>/dev/null | sort -V | tail -n 1 || true)
             if [ -z "$HP_PY" ] || [ ! -x "$HP_PY" ]; then HP_PY=$(command -v python3); fi
-            "$HP_PY" -m venv "$HOME/.hp_prep_venv" || ((sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true) && (sudo apt-get update -qq || true) && sudo apt-get install -y -qq python3-venv && python3 -m venv "$HOME/.hp_prep_venv")
+            if ! "$HP_PY" -m venv "$HOME/.hp_prep_venv" 2>/dev/null; then
+              sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true
+              sudo apt-get update -qq || true
+              sudo apt-get install -y -qq python3-venv
+              python3 -m venv "$HOME/.hp_prep_venv"
+            fi
             "$HOME/.hp_prep_venv/bin/pip" install -q --disable-pip-version-check --prefer-binary -r requirements.txt
           fi
           echo "$HOME/.hp_prep_venv/bin" >> "$GITHUB_PATH"
@@ -62,8 +67,8 @@ jobs:
           rm -f *.mp4
           python -u .hp_turbo/stage1_prepare.py
 
-      - name: Save ElevenLabs Audio Cache
-        if: always()
+      - name: Save ElevenLabs Audio Cache (Only When New WAVs Were Synthesized)
+        if: always() && hashFiles('.hp_cache_dirty') != ''
         uses: actions/cache/save@v4
         with:
           path: eleven_cache
@@ -104,7 +109,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.mode == 'matrix'
     runs-on: ubuntu-24.04
-    timeout-minutes: 3
+    timeout-minutes: 5
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -120,21 +125,31 @@ jobs:
           name: hp-render-plan
           path: _hp_plan
 
-      - name: Render 1080p@30fps H.264 Shard (Isolated FDs + Hard Kill)
-        timeout-minutes: 3
+      - name: Render 1080p@30fps H.264 Shard (Deterministic Venv + Hard Kill)
+        timeout-minutes: 4
         run: |
-          HP_PY=$(ls -1d /opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3 2>/dev/null | sort -V | tail -n 1 || true)
-          if [ -z "$HP_PY" ] || [ ! -x "$HP_PY" ]; then HP_PY=$(command -v python3); fi
-          if ! "$HP_PY" -c "import playwright" 2>/dev/null; then
-            timeout -k 5 45s "$HP_PY" -m pip install -q --no-cache-dir --disable-pip-version-check --prefer-binary "playwright>=1.49.0" </dev/null || (
-              "$HP_PY" -m venv "$HOME/.hp_pw_venv" </dev/null
-              HP_PY="$HOME/.hp_pw_venv/bin/python"
-              timeout -k 5 45s "$HP_PY" -m pip install -q --no-cache-dir --disable-pip-version-check --prefer-binary "playwright>=1.49.0" </dev/null
-            )
+          PW_VENV="$HOME/.hp_pw_venv"
+          if [ ! -x "$PW_VENV/bin/python" ] || ! "$PW_VENV/bin/python" -c "import playwright" 2>/dev/null; then
+            rm -rf "$PW_VENV"
+            BASE_PY=$(ls -1d /opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$BASE_PY" ] || [ ! -x "$BASE_PY" ]; then BASE_PY=$(command -v python3); fi
+            if ! "$BASE_PY" -m venv "$PW_VENV" </dev/null 2>/dev/null; then
+              sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true
+              sudo apt-get update -qq || true
+              sudo apt-get install -y -qq python3-venv </dev/null
+              python3 -m venv "$PW_VENV" </dev/null
+            fi
+            "$PW_VENV/bin/pip" install -q --no-cache-dir --disable-pip-version-check --prefer-binary "playwright>=1.49.0" </dev/null
           fi
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq ffmpeg </dev/null
+          fi
+          "$PW_VENV/bin/python" -c "import playwright.sync_api" </dev/null
           STAGE2_PY=$(find _hp_plan -name "stage2_shard.py" | head -n 1)
           set +e
-          timeout --kill-after=5s 150s "$HP_PY" -u "$STAGE2_PY" ${{ matrix.shard }} </dev/null
+          timeout --kill-after=5s 165s "$PW_VENV/bin/python" -u "$STAGE2_PY" ${{ matrix.shard }} </dev/null
           RC=$?
           pkill -9 -f "chrome|chromium|playwright" 2>/dev/null || true
           exit $RC
@@ -170,6 +185,11 @@ jobs:
         timeout-minutes: 4
         run: |
           rm -f *.mp4
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq ffmpeg </dev/null
+          fi
           STAGE3_PY=$(find _dl_all -name "stage3_mux.py" | head -n 1)
           set +e
           python3 -u "$STAGE3_PY" </dev/null

@@ -309,6 +309,13 @@ if _HP_STAGE == "PREPARE":
                         f"(API: {api_cnt}, кэш: {cache_cnt}, {time.time() - t0:.1f}с)",
                         flush=True,
                     )
+        if api_cnt > 0:
+            try:
+                open(".hp_cache_dirty", "w", encoding="utf-8").write(str(api_cnt))
+            except Exception:
+                pass
+        else:
+            orig_print("  💎 [ZERO CREDITS] 100% озвучки взято из кэша — с аккаунта ElevenLabs списано 0 символов!", flush=True)
 
     orig_print = builtins.print
     def _hp_print(*args, **kwargs):
@@ -419,23 +426,7 @@ if _HP_STAGE == "PREPARE":
         if not os.path.isfile(master_src):
             raise RuntimeError(f"Не найден lesson_master.wav: {master_src}")
 
-        board_dst = os.path.join(plan_dir, "board.html")
-        shutil.copyfile(board_src, board_dst)
-        # Pre-cache MathJax tex-svg.js ONCE in Stage 1 so 56 headless Chrome workers load it locally in 5ms (0 CDN hangs!)
-        try:
-            b_txt = open(board_dst, "r", encoding="utf-8").read()
-            mjx_url = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"
-            if mjx_url in b_txt:
-                import urllib.request as _ureq
-                with _ureq.urlopen(mjx_url, timeout=12) as _mr:
-                    mjx_js = _mr.read()
-                if len(mjx_js) > 100000:
-                    open(os.path.join(plan_dir, "tex-svg.js"), "wb").write(mjx_js)
-                    b_txt = b_txt.replace(mjx_url, "tex-svg.js")
-            b_txt = b_txt.replace("setTimeout(r, 5000)", "setTimeout(r, 1800)")
-            open(board_dst, "w", encoding="utf-8").write(b_txt)
-        except Exception:
-            pass
+        shutil.copyfile(board_src, os.path.join(plan_dir, "board.html"))
         shutil.copyfile(job_json_path, os.path.join(plan_dir, "render_job.json"))
 
         # Bundle worker & mux scripts right inside _hp_plan so Jobs 2 & 3 skip git checkout!

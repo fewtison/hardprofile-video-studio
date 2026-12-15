@@ -34,11 +34,15 @@ def _ensure_playwright_python() -> str:
     if not os.path.isfile(v_py):
         candidates = sorted(glob.glob("/opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3"))
         base_py = candidates[-1] if candidates else sys.executable
-        subprocess.run([base_py, "-m", "venv", venv_dir], check=True, timeout=30)
+        rc_v = subprocess.call([base_py, "-m", "venv", venv_dir])
+        if rc_v != 0:
+            subprocess.call(["sudo", "apt-get", "update", "-qq"])
+            subprocess.call(["sudo", "apt-get", "install", "-y", "-qq", "python3-venv"])
+            subprocess.run([sys.executable, "-m", "venv", venv_dir], check=True, timeout=40)
         subprocess.run(
             [os.path.join(venv_dir, "bin", "pip"), "install", "-q", "--no-cache-dir", "--disable-pip-version-check", "--prefer-binary", "playwright>=1.49.0"],
             check=True,
-            timeout=50,
+            timeout=60,
         )
     return v_py
 
