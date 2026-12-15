@@ -172,4 +172,4 @@ if IN_COLAB and colab_files is not None:
     colab_files.download(target_mp4)
 else:
     print(f"✅ Готовый мастер-файл: {os.path.abspath(target_mp4)}", flush=True)
-# CLOUD_JOB_TAG: 20261215_100934_258c
+# CLOUD_JOB_TAG: 20261215_102729_3dd0

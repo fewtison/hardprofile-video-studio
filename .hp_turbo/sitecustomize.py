@@ -167,11 +167,25 @@ if _HP_STAGE == "PREPARE":
         _BATCH_COND = threading.Condition()
         _PENDING_ITEMS = []  # list of (text, take_idx, concurrent.futures.Future)
         _DISPATCHER_STARTED = False
-        # Strictly capped at 2 concurrent Mega-Jobs -> NEVER spawns 5 cold GPUs!
-        _GPU_BATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        # Strictly gated to 3 in-flight chunks (5 phrases each):
+        # • Reuses 2-3 warm GPUs back-to-back with 0 extra cold-starts
+        # • Each 5-phrase chunk finishes in ~20-35s and IMMEDIATELY writes .wav files to eleven_cache!
+        _GPU_BATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+
+        def _cancel_runpod_job(sess, rp_headers: dict, job_id: str):
+            if not job_id:
+                return
+            cancel_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/cancel/{job_id}"
+            try:
+                if sess is not None:
+                    sess.post(cancel_url, headers=rp_headers, timeout=8)
+                else:
+                    _orig_req_post(cancel_url, headers=rp_headers, timeout=8)
+            except Exception:
+                pass
 
         def _execute_runpod_batch(batch_items: list):
-            """Sends a batch of (text, take_idx, fut) to RunPod in ONE GPU job."""
+            """Sends a compact 5-phrase chunk to RunPod in ONE GPU job (~25s, <1MB JSON)."""
             sess = _get_thread_session()
             rp_headers = {
                 "Authorization": f"Bearer {_RP_API_KEY}",
@@ -179,12 +193,10 @@ if _HP_STAGE == "PREPARE":
             }
             run_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/run"
 
-            # Sort items by length so batched tensor generation on GPU has near-zero padding waste
             indexed = list(enumerate(batch_items))
             indexed.sort(key=lambda pair: len(pair[1][0]))
 
             texts_payload = [pair[1][0] for pair in indexed]
-            # Use max take_idx in this micro-batch (normally 0 for initial wave, 1 for any retake)
             batch_take = max(int(pair[1][1]) for pair in indexed)
 
             if len(texts_payload) == 1:
@@ -194,7 +206,7 @@ if _HP_STAGE == "PREPARE":
                         "text": texts_payload[0],
                         "take_idx": batch_take,
                         "temperature": 0.32,
-                        "subtalker_temperature": 0.30,
+                        "subtalker_temperature": 0.32,
                         "top_p": 0.80,
                         "output_format": "mp3_44100_256",
                     }
@@ -206,7 +218,7 @@ if _HP_STAGE == "PREPARE":
                         "texts": texts_payload,
                         "take_idx": batch_take,
                         "temperature": 0.32,
-                        "subtalker_temperature": 0.30,
+                        "subtalker_temperature": 0.32,
                         "top_p": 0.80,
                         "output_format": "mp3_44100_256",
                     }
@@ -214,6 +226,7 @@ if _HP_STAGE == "PREPARE":
 
             last_err = ""
             for attempt in range(3):
+                job_id = None
                 try:
                     r_sub = (
                         sess.post(run_url, headers=rp_headers, json=payload, timeout=30)
@@ -222,7 +235,7 @@ if _HP_STAGE == "PREPARE":
                     )
                     if r_sub.status_code >= 500 or r_sub.status_code == 429:
                         last_err = f"HTTP {r_sub.status_code}: {r_sub.text[:200]}"
-                        time.sleep(1.2 * (attempt + 1))
+                        time.sleep(1.5 * (attempt + 1))
                         continue
                     if r_sub.status_code != 200:
                         err_resp = _SyntheticResp(r_sub.status_code, text=f"RunPod submit error: {r_sub.text[:300]}")
@@ -239,11 +252,27 @@ if _HP_STAGE == "PREPARE":
                         continue
 
                     status_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/status/{job_id}"
-                    t_start = time.time()
-                    poll_delay = 0.35
-                    while (time.time() - t_start) < 380.0:
+                    t_queue_start = time.time()
+                    t_exec_start = None
+                    poll_delay = 0.40
+
+                    while True:
+                        now = time.time()
+                        if t_exec_start is None:
+                            # Waiting for cold pull / worker allocation: allow up to 260s
+                            if (now - t_queue_start) > 260.0:
+                                last_err = "Queue/cold-start exceeded 260s"
+                                _cancel_runpod_job(sess, rp_headers, job_id)
+                                break
+                        else:
+                            # Actively executing 5 phrases on GPU: allow up to 180s (~6x normal 30s)
+                            if (now - t_exec_start) > 180.0:
+                                last_err = "Active GPU execution of 5-phrase chunk exceeded 180s"
+                                _cancel_runpod_job(sess, rp_headers, job_id)
+                                break
+
                         time.sleep(poll_delay)
-                        poll_delay = min(0.95, poll_delay * 1.10)
+                        poll_delay = min(0.90, poll_delay * 1.10)
                         r_st = (
                             sess.get(status_url, headers=rp_headers, timeout=30)
                             if sess is not None
@@ -253,10 +282,14 @@ if _HP_STAGE == "PREPARE":
                             continue
                         if r_st.status_code != 200:
                             last_err = f"Status HTTP {r_st.status_code}: {r_st.text[:200]}"
+                            _cancel_runpod_job(sess, rp_headers, job_id)
                             break
+
                         st_j = r_st.json()
                         st = str(st_j.get("status", "")).upper()
-                        if st == "COMPLETED":
+                        if st == "IN_PROGRESS" and t_exec_start is None:
+                            t_exec_start = time.time()
+                        elif st == "COMPLETED":
                             out_obj = st_j.get("output") or {}
                             if len(texts_payload) == 1:
                                 b64_single = out_obj.get("audio_b64", "")
@@ -282,20 +315,22 @@ if _HP_STAGE == "PREPARE":
                                     fut.set_result(_SyntheticResp(200, content=raw_mp3))
                             return
 
-                        if st in ("FAILED", "CANCELLED", "TIMED_OUT"):
+                        elif st in ("FAILED", "CANCELLED", "TIMED_OUT"):
                             last_err = f"RunPod job {st}: {st_j}"
                             break
                 except Exception as exc:
                     last_err = str(exc)
+                    _cancel_runpod_job(sess, rp_headers, job_id)
                     time.sleep(1.0 * (attempt + 1))
 
-            fail_resp = _SyntheticResp(502, text=f"RunPod Qwen3 batch failed after 3 tries: {last_err[:300]}")
+            fail_resp = _SyntheticResp(502, text=f"RunPod Qwen3 chunk failed after 3 tries: {last_err[:300]}")
             for _, (_, _, fut) in indexed:
                 if not fut.done():
                     fut.set_result(fail_resp)
 
         def _batch_collector_loop():
-            WINDOW_SEC = 0.140
+            CHUNK_MAX = 5
+            WINDOW_SEC = 0.120
             while True:
                 with _BATCH_COND:
                     while not _PENDING_ITEMS:
@@ -315,17 +350,11 @@ if _HP_STAGE == "PREPARE":
                     by_take.setdefault(it[1], []).append(it)
 
                 for _tk, group in sorted(by_take.items()):
-                    # <= 22 phrases -> 1 Mega-Job (only 1 GPU wakes up = minimum billing!)
-                    # >  22 phrases -> 2 balanced Mega-Jobs across at most 2 GPUs!
-                    if len(group) <= 22:
-                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, group)
-                    else:
-                        # Interleave by length so both GPUs finish at the exact same second!
-                        group.sort(key=lambda x: len(x[0]))
-                        g1 = group[0::2]
-                        g2 = group[1::2]
-                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, g1)
-                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, g2)
+                    # Sort globally by length and slice into fast 5-phrase streaming chunks!
+                    group.sort(key=lambda x: len(x[0]))
+                    for i in range(0, len(group), CHUNK_MAX):
+                        chunk = group[i : i + CHUNK_MAX]
+                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, chunk)
 
         def _enqueue_runpod_qwen_tts(text: str, take_idx: int) -> _SyntheticResp:
             global _DISPATCHER_STARTED
@@ -337,7 +366,7 @@ if _HP_STAGE == "PREPARE":
                     th.start()
                 _PENDING_ITEMS.append((text, int(take_idx), fut))
                 _BATCH_COND.notify()
-            return fut.result(timeout=410.0)
+            return fut.result(timeout=900.0)
 
         def _hp_req_get(url, *args, **kwargs):
             global _HP_ELEVEN_TIER
@@ -504,7 +533,7 @@ if _HP_STAGE == "PREPARE":
     def _tier_concurrency(tier: str, n_tasks: int) -> int:
         if _USE_RUNPOD_QWEN or "qwen3_runpod" in tier:
             # Launch all uncached tasks simultaneously so the 90ms Batch Multiplexer sees the full wave at once!
-            return max(1, min(96, n_tasks))
+            return max(1, min(128, n_tasks))
         if tier == "free":
             return 2
         if tier == "starter":
@@ -617,12 +646,12 @@ if _HP_STAGE == "PREPARE":
         workers = max(1, min(workers, len(tasks)))
         t0 = time.time()
         eng_lbl = (
-            f"RunPod Qwen3-TTS Baritone Mega-Batch (Max 2 GPU) (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
+            f"RunPod Qwen3-TTS Baritone Stream×5 (Max 3 Warm GPUs) (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
             if _USE_RUNPOD_QWEN
             else f"ElevenLabs ({_HP_ELEVEN_TIER or 'auto'})"
         )
         orig_print(
-            f"⚡ [TURBO TTS v4.2 BARITONE] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
+            f"⚡ [TURBO TTS v4.3 BARITONE] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
             flush=True,
         )
 
@@ -659,7 +688,7 @@ if _HP_STAGE == "PREPARE":
                 except Exception as exc:
                     done_cnt += 1
                     orig_print(f"  ⚠️ [TURBO TTS] Досинтез фразы в основном цикле ({exc})", flush=True)
-                if done_cnt % 12 == 0 or done_cnt == len(tasks):
+                if done_cnt % 5 == 0 or done_cnt == len(tasks):
                     orig_print(
                         f"  ⚡ [TURBO TTS] Готово {done_cnt}/{len(tasks)} "
                         f"(GPU: {api_cnt}, кэш: {cache_cnt}, {time.time() - t0:.1f}с)",
