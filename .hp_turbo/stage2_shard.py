@@ -176,7 +176,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
     x264_cmd_base = [
         "ffmpeg", "-y", "-loglevel", "error", "-nostats",
         "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-i", "-",
-        "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
         "-threads", "2",
         "-bf", "0",
         "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
@@ -372,7 +372,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                     prog = (f_i + 1) / float(active_f)
                     e_val = energies[f_i] if f_i < len(energies) else 0.0
                     set_frame_state(prog, e_val, global_f)
-                    jpg_bytes = grab_jpeg(90)
+                    jpg_bytes = grab_jpeg(86)
                     if a_i == 0 and f_i == 0:
                         with open(os.path.join(out_dir, f"first_{s_i:02d}.jpg"), "wb") as fj:
                             fj.write(jpg_bytes)

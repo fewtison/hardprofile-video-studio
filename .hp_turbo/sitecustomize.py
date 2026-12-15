@@ -167,7 +167,8 @@ if _HP_STAGE == "PREPARE":
         _BATCH_COND = threading.Condition()
         _PENDING_ITEMS = []  # list of (text, take_idx, concurrent.futures.Future)
         _DISPATCHER_STARTED = False
-        _GPU_BATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        # Strictly capped at 2 concurrent Mega-Jobs -> NEVER spawns 5 cold GPUs!
+        _GPU_BATCH_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
         def _execute_runpod_batch(batch_items: list):
             """Sends a batch of (text, take_idx, fut) to RunPod in ONE GPU job."""
@@ -192,7 +193,10 @@ if _HP_STAGE == "PREPARE":
                         "mode": "tts",
                         "text": texts_payload[0],
                         "take_idx": batch_take,
-                        "output_format": "mp3_44100_192",
+                        "temperature": 0.32,
+                        "subtalker_temperature": 0.30,
+                        "top_p": 0.80,
+                        "output_format": "mp3_44100_256",
                     }
                 }
             else:
@@ -201,7 +205,10 @@ if _HP_STAGE == "PREPARE":
                         "mode": "tts",
                         "texts": texts_payload,
                         "take_idx": batch_take,
-                        "output_format": "mp3_44100_192",
+                        "temperature": 0.32,
+                        "subtalker_temperature": 0.30,
+                        "top_p": 0.80,
+                        "output_format": "mp3_44100_256",
                     }
                 }
 
@@ -234,7 +241,7 @@ if _HP_STAGE == "PREPARE":
                     status_url = f"https://api.runpod.ai/v2/{_RP_ENDPOINT_ID}/status/{job_id}"
                     t_start = time.time()
                     poll_delay = 0.35
-                    while (time.time() - t_start) < 240.0:
+                    while (time.time() - t_start) < 380.0:
                         time.sleep(poll_delay)
                         poll_delay = min(0.95, poll_delay * 1.10)
                         r_st = (
@@ -288,14 +295,13 @@ if _HP_STAGE == "PREPARE":
                     fut.set_result(fail_resp)
 
         def _batch_collector_loop():
-            BATCH_MAX = 6
-            WINDOW_SEC = 0.090
+            WINDOW_SEC = 0.140
             while True:
                 with _BATCH_COND:
                     while not _PENDING_ITEMS:
                         _BATCH_COND.wait()
                     t_deadline = time.time() + WINDOW_SEC
-                    while len(_PENDING_ITEMS) < 96:
+                    while len(_PENDING_ITEMS) < 120:
                         rem = t_deadline - time.time()
                         if rem <= 0:
                             break
@@ -304,16 +310,22 @@ if _HP_STAGE == "PREPARE":
                     snapshot = list(_PENDING_ITEMS)
                     _PENDING_ITEMS.clear()
 
-                # Group by take_idx, sort all items by text length globally so every batch has uniform length!
                 by_take = {}
                 for it in snapshot:
                     by_take.setdefault(it[1], []).append(it)
 
                 for _tk, group in sorted(by_take.items()):
-                    group.sort(key=lambda x: len(x[0]))
-                    for i in range(0, len(group), BATCH_MAX):
-                        chunk = group[i : i + BATCH_MAX]
-                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, chunk)
+                    # <= 22 phrases -> 1 Mega-Job (only 1 GPU wakes up = minimum billing!)
+                    # >  22 phrases -> 2 balanced Mega-Jobs across at most 2 GPUs!
+                    if len(group) <= 22:
+                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, group)
+                    else:
+                        # Interleave by length so both GPUs finish at the exact same second!
+                        group.sort(key=lambda x: len(x[0]))
+                        g1 = group[0::2]
+                        g2 = group[1::2]
+                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, g1)
+                        _GPU_BATCH_POOL.submit(_execute_runpod_batch, g2)
 
         def _enqueue_runpod_qwen_tts(text: str, take_idx: int) -> _SyntheticResp:
             global _DISPATCHER_STARTED
@@ -325,7 +337,7 @@ if _HP_STAGE == "PREPARE":
                     th.start()
                 _PENDING_ITEMS.append((text, int(take_idx), fut))
                 _BATCH_COND.notify()
-            return fut.result(timeout=320.0)
+            return fut.result(timeout=410.0)
 
         def _hp_req_get(url, *args, **kwargs):
             global _HP_ELEVEN_TIER
@@ -605,12 +617,12 @@ if _HP_STAGE == "PREPARE":
         workers = max(1, min(workers, len(tasks)))
         t0 = time.time()
         eng_lbl = (
-            f"RunPod Qwen3-TTS GPU Batch×6 (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
+            f"RunPod Qwen3-TTS Baritone Mega-Batch (Max 2 GPU) (Endpoint {_RP_ENDPOINT_ID[:8]}...)"
             if _USE_RUNPOD_QWEN
             else f"ElevenLabs ({_HP_ELEVEN_TIER or 'auto'})"
         )
         orig_print(
-            f"⚡ [TURBO TTS v4.1] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
+            f"⚡ [TURBO TTS v4.2 BARITONE] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
             flush=True,
         )
 
@@ -840,6 +852,51 @@ if _HP_STAGE == "PREPARE":
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)
+
+
+    # Intercept Step 3/4 ffmpeg DAW mastering in v16.2 scripts:
+    # Replace ElevenLabs' bass-cutting / nasal-boosting EQ with warm chest-baritone mastering!
+    if _USE_RUNPOD_QWEN:
+        _orig_sub_run = subprocess.run
+        _orig_sub_call = subprocess.call
+
+        def _rewrite_eleven_eq_cmd(cmd):
+            if not isinstance(cmd, (list, tuple)) or len(cmd) < 4:
+                return cmd
+            exe = os.path.basename(str(cmd[0])).lower()
+            if "ffmpeg" not in exe:
+                return cmd
+            new_cmd = list(cmd)
+            for idx_c in range(len(new_cmd) - 1):
+                if str(new_cmd[idx_c]) in ("-af", "-filter:a"):
+                    af_str = str(new_cmd[idx_c + 1])
+                    if any(tok in af_str for tok in ("highpass", "equalizer", "treble", "acompressor", "loudnorm", "dynaudnorm")):
+                        new_cmd[idx_c + 1] = (
+                            "highpass=f=32,"
+                            "equalizer=f=112:t=q:w=1.05:g=2.0,"
+                            "equalizer=f=3400:t=q:w=1.4:g=-1.2,"
+                            "alimiter=limit=0.93"
+                        )
+            return new_cmd
+
+        def _hp_sub_run(*popenargs, **kwargs):
+            if popenargs:
+                popenargs = (_rewrite_eleven_eq_cmd(popenargs[0]),) + popenargs[1:]
+            elif "args" in kwargs:
+                kwargs = dict(kwargs)
+                kwargs["args"] = _rewrite_eleven_eq_cmd(kwargs["args"])
+            return _orig_sub_run(*popenargs, **kwargs)
+
+        def _hp_sub_call(*popenargs, **kwargs):
+            if popenargs:
+                popenargs = (_rewrite_eleven_eq_cmd(popenargs[0]),) + popenargs[1:]
+            elif "args" in kwargs:
+                kwargs = dict(kwargs)
+                kwargs["args"] = _rewrite_eleven_eq_cmd(kwargs["args"])
+            return _orig_sub_call(*popenargs, **kwargs)
+
+        subprocess.run = _hp_sub_run
+        subprocess.call = _hp_sub_call
 
     _orig_popen = subprocess.Popen
     class _HpPopen(_orig_popen):

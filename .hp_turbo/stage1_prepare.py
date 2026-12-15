@@ -46,6 +46,18 @@ def main():
         os.remove(marker_path)
 
     os.makedirs("eleven_cache", exist_ok=True)
+    baritone_marker = os.path.join("eleven_cache", ".baritone_v42_ok")
+    if os.environ.get("RUNPOD_ENDPOINT_ID", "").strip() and not os.path.isfile(baritone_marker):
+        for old_fn in os.listdir("eleven_cache"):
+            old_fp = os.path.join("eleven_cache", old_fn)
+            if os.path.isfile(old_fp):
+                try:
+                    os.remove(old_fp)
+                except Exception:
+                    pass
+        with open(baritone_marker, "w", encoding="utf-8") as bmf:
+            bmf.write("v4.2_baritone_locked")
+        print("  🧹 Очищен старый кэш озвучки v4.1 (переход на чистый баритон v4.2).", flush=True)
 
     rp_ep = os.environ.get("RUNPOD_ENDPOINT_ID", "").strip()
     rp_key = os.environ.get("RUNPOD_API_KEY", "").strip()
