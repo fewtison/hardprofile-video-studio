@@ -419,7 +419,23 @@ if _HP_STAGE == "PREPARE":
         if not os.path.isfile(master_src):
             raise RuntimeError(f"Не найден lesson_master.wav: {master_src}")
 
-        shutil.copyfile(board_src, os.path.join(plan_dir, "board.html"))
+        board_dst = os.path.join(plan_dir, "board.html")
+        shutil.copyfile(board_src, board_dst)
+        # Pre-cache MathJax tex-svg.js ONCE in Stage 1 so 56 headless Chrome workers load it locally in 5ms (0 CDN hangs!)
+        try:
+            b_txt = open(board_dst, "r", encoding="utf-8").read()
+            mjx_url = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"
+            if mjx_url in b_txt:
+                import urllib.request as _ureq
+                with _ureq.urlopen(mjx_url, timeout=12) as _mr:
+                    mjx_js = _mr.read()
+                if len(mjx_js) > 100000:
+                    open(os.path.join(plan_dir, "tex-svg.js"), "wb").write(mjx_js)
+                    b_txt = b_txt.replace(mjx_url, "tex-svg.js")
+            b_txt = b_txt.replace("setTimeout(r, 5000)", "setTimeout(r, 1800)")
+            open(board_dst, "w", encoding="utf-8").write(b_txt)
+        except Exception:
+            pass
         shutil.copyfile(job_json_path, os.path.join(plan_dir, "render_job.json"))
 
         # Bundle worker & mux scripts right inside _hp_plan so Jobs 2 & 3 skip git checkout!
@@ -462,7 +478,7 @@ if _HP_STAGE == "PREPARE":
                 u_idx += 1
 
         # Scale up to 18 parallel 4-vCPU public servers = 72 vCPUs simultaneously!
-        target_shards = min(18, max(1, len(units)))
+        target_shards = min(14, max(1, len(units)))
         shards = _build_balanced_shards(weights, target_shards)
 
         meta_obj = {

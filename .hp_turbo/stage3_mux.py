@@ -1,8 +1,10 @@
 import concurrent.futures
+import glob
 import io
 import json
 import os
 import subprocess
+import sys
 import time
 
 try:
@@ -10,12 +12,36 @@ try:
 except ImportError:
     _PIL_Image = None
 
+
 def _index_all_files(root_dir: str) -> dict:
     idx = {}
     for r, _dirs, files in os.walk(root_dir):
         for fn in files:
-            idx[fn] = os.path.abspath(os.path.join(r, fn))
+            fp = os.path.abspath(os.path.join(r, fn))
+            if os.path.getsize(fp) > 0:
+                idx[fn] = fp
     return idx
+
+
+def _ensure_playwright_python() -> str:
+    try:
+        import playwright  # noqa: F401
+        return sys.executable
+    except ImportError:
+        pass
+    venv_dir = os.path.expanduser("~/.hp_mux_pw_venv")
+    v_py = os.path.join(venv_dir, "bin", "python")
+    if not os.path.isfile(v_py):
+        candidates = sorted(glob.glob("/opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3"))
+        base_py = candidates[-1] if candidates else sys.executable
+        subprocess.run([base_py, "-m", "venv", venv_dir], check=True, timeout=30)
+        subprocess.run(
+            [os.path.join(venv_dir, "bin", "pip"), "install", "-q", "--no-cache-dir", "--disable-pip-version-check", "--prefer-binary", "playwright>=1.49.0"],
+            check=True,
+            timeout=50,
+        )
+    return v_py
+
 
 def _build_transition_clip(args):
     s_i, last_jpg, first_jpg, trans_frames, fps, out_clip = args
@@ -27,29 +53,28 @@ def _build_transition_clip(args):
         cmd = [
             "ffmpeg", "-y", "-loglevel", "error", "-nostats",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-i", "-",
-            "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
             "-bf", "0",
             "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
             "-r", str(fps), "-video_track_timescale", "15360",
             "-x264-params", "stitchable=1",
             out_clip,
         ]
-        pr = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        pr = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, close_fds=True)
         for tr_i in range(trans_frames):
             alpha = (tr_i + 1) / float(trans_frames + 1)
             s_alpha = alpha * alpha * (3.0 - 2.0 * alpha)
             blended = _PIL_Image.blend(im_a, im_b, s_alpha)
             buf = io.BytesIO()
-            blended.save(buf, format="JPEG", quality=94)
+            blended.save(buf, format="JPEG", quality=92)
             pr.stdin.write(buf.getvalue())
         pr.stdin.close()
         err = pr.stderr.read()
-        pr.wait()
+        pr.wait(timeout=20)
         if pr.returncode != 0:
             raise RuntimeError(f"Ошибка склейки перехода сцены {s_i}: {err.decode('utf-8', 'ignore')[-250:]}")
         return out_clip
 
-    # Pure-FFmpeg fallback (0 external Python packages required! FFmpeg 6/7/8 compatible)
     d = float(trans_frames + 1)
     u = f"((N+1)/{d:.1f})"
     s = f"({u}*{u}*(3-2*{u}))"
@@ -61,22 +86,24 @@ def _build_transition_clip(args):
         "-loop", "1", "-framerate", str(fps), "-t", in_dur, "-i", first_jpg,
         "-filter_complex", f"[0:v]format=rgb24[a];[1:v]format=rgb24[b];[a][b]blend=all_expr='{expr}',format=yuv420p",
         "-frames:v", str(trans_frames),
-        "-c:v", "libx264", "-preset", "superfast", "-crf", "18",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
         "-bf", "0",
         "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
         "-r", str(fps), "-video_track_timescale", "15360",
         "-x264-params", "stitchable=1",
         out_clip,
     ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=25)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg transition blend error {s_i}: {res.stderr.decode('utf-8', 'ignore')[-1200:]}")
     return out_clip
+
 
 def main():
     t0 = time.time()
     dl_dir = os.path.abspath("_dl_all")
     work_dir = os.path.abspath("_hp_mux_work")
+    rescue_dir = os.path.abspath("_hp_mux_rescue")
     os.makedirs(work_dir, exist_ok=True)
 
     file_map = _index_all_files(dl_dir)
@@ -98,6 +125,42 @@ def main():
     trans_frames = int(meta["transition_frames"])
     out_name = os.path.basename(meta["out_name"])
     scenes = job["scenes"]
+    units = meta["units"]
+
+    # Check if any unit or boundary JPEG was missed due to a stalled GitHub matrix runner!
+    missing_u = []
+    for u in units:
+        u_idx = int(u["u_idx"])
+        s_i = int(u["s_i"])
+        a_i = int(u["a_i"])
+        acts = scenes[s_i].get("actions", [])
+        sk = f"seg_u{u_idx:04d}.mp4"
+        need = sk not in file_map
+        if not need and a_i == 0 and f"first_{s_i:02d}.jpg" not in file_map:
+            need = True
+        if not need and acts and a_i == len(acts) - 1 and f"last_{s_i:02d}.jpg" not in file_map:
+            need = True
+        if need:
+            missing_u.append(u_idx)
+
+    if missing_u:
+        if len(missing_u) > 18:
+            raise SystemExit(
+                f"❌ Отсутствует слишком много сегментов ({len(missing_u)} из {len(units)}) — проверь лог рендер-серверов."
+            )
+        if "stage2_shard.py" not in file_map:
+            raise SystemExit(f"❌ Отсутствуют сегменты {missing_u}, и не найден stage2_shard.py для досборки.")
+        plan_dir = os.path.dirname(file_map["meta.json"])
+        os.makedirs(rescue_dir, exist_ok=True)
+        pw_py = _ensure_playwright_python()
+        u_csv = ",".join(str(x) for x in missing_u)
+        rc = subprocess.call(
+            [pw_py, "-u", file_map["stage2_shard.py"], "--rescue-units", plan_dir, rescue_dir, u_csv],
+            stdin=subprocess.DEVNULL,
+        )
+        if rc != 0:
+            raise SystemExit(f"❌ Авто-досборка сегментов {missing_u} завершилась с ошибкой (код {rc}).")
+        file_map.update(_index_all_files(rescue_dir))
 
     trans_tasks = []
     if trans_frames > 0 and len(scenes) > 1:
@@ -153,6 +216,7 @@ def main():
 
     mb = os.path.getsize(out_name) / (1024 * 1024)
     print(f"🔥 ФИНАЛЬНЫЙ МАСТЕР СОБРАН ЗА {time.time() - t0:.2f}с: {out_name} ({mb:.1f} МБ)", flush=True)
+
 
 if __name__ == "__main__":
     main()
