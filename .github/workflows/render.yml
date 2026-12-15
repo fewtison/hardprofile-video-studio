@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: "1/3 • Потоковая озвучка Qwen3-TTS и таймлайн (RunPod Economy v4.4)"
+    name: "1/3 • Потоковая озвучка Qwen3-TTS и таймлайн (RunPod Natural G2P v4.5)"
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -54,9 +54,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: eleven_cache
-          key: qwen3-baritone-v42-${{ github.run_id }}
+          key: qwen3-v45-baritone-${{ github.run_id }}
           restore-keys: |
-            qwen3-baritone-v42-
+            qwen3-v45-baritone-
 
       - name: Synthesize Batched Audio & Build 72-Core Plan
         id: prep
@@ -69,7 +69,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: eleven_cache
-          key: qwen3-baritone-v42-${{ github.run_id }}
+          key: qwen3-v45-baritone-${{ github.run_id }}
 
       - name: Upload Render Plan & Engine
         if: steps.prep.outputs.mode == 'matrix'

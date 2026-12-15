@@ -222,9 +222,9 @@ if _HP_STAGE == "PREPARE":
                     "mode": "tts",
                     "texts": texts_payload,
                     "take_idx": 0,
-                    "temperature": 0.30,
-                    "subtalker_temperature": 0.30,
-                    "top_p": 0.78,
+                    "temperature": 0.40,
+                    "subtalker_temperature": 0.36,
+                    "top_p": 0.84,
                     "output_format": "mp3_44100_192",
                 }
             }
@@ -322,7 +322,7 @@ if _HP_STAGE == "PREPARE":
 
                         est_cents = cur_tot_gpu * 0.00018 * 100.0
                         orig_print(
-                            f"    ✓ [RunPod v4.4] Пачка #{_RP_STATS['batches']} ({len(indexed)} фраз) за {gen_s:.1f}с GPU "
+                            f"    ✓ [RunPod v4.5 G2P] Пачка #{_RP_STATS['batches']} ({len(indexed)} фраз) за {gen_s:.1f}с GPU "
                             f"| всего GPU: {cur_tot_gpu:.1f}с (~{est_cents:.1f}¢)",
                             flush=True,
                         )
@@ -616,7 +616,7 @@ if _HP_STAGE == "PREPARE":
             else f"ElevenLabs ({_HP_ELEVEN_TIER or 'auto'})"
         )
         orig_print(
-            f"⚡ [TURBO TTS v4.4 SINGLE-SHOT ECONOMY] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
+            f"⚡ [TURBO TTS v4.5 G2P SINGLE-SHOT ECONOMY] Пакетная озвучка {len(tasks)} реплик -> {eng_lbl}...",
             flush=True,
         )
 
