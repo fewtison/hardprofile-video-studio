@@ -57,7 +57,7 @@ def _build_transition_clip(args):
         cmd = [
             "ffmpeg", "-y", "-loglevel", "error", "-nostats",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-i", "-",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+            "-c:v", "libx264", "-preset", "fast", "-tune", "stillimage", "-crf", "21",
             "-bf", "0",
             "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
             "-r", str(fps), "-video_track_timescale", "15360",
@@ -90,7 +90,7 @@ def _build_transition_clip(args):
         "-loop", "1", "-framerate", str(fps), "-t", in_dur, "-i", first_jpg,
         "-filter_complex", f"[0:v]format=rgb24[a];[1:v]format=rgb24[b];[a][b]blend=all_expr='{expr}',format=yuv420p",
         "-frames:v", str(trans_frames),
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+        "-c:v", "libx264", "-preset", "fast", "-tune", "stillimage", "-crf", "21",
         "-bf", "0",
         "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",
         "-r", str(fps), "-video_track_timescale", "15360",
@@ -206,7 +206,7 @@ def main():
         audio_args = ["-c:a", "copy"]
     else:
         audio_in = file_map["lesson_master.wav"]
-        audio_args = ["-c:a", "aac", "-b:a", "256k"]
+        audio_args = ["-c:a", "aac", "-b:a", "160k"]
 
     subprocess.run([
         "ffmpeg", "-y", "-loglevel", "error", "-nostats",

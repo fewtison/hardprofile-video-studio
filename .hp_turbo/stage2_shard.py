@@ -175,7 +175,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
     x264_cmd_base = [
         "ffmpeg", "-y", "-loglevel", "error", "-nostats",
         "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", str(fps), "-i", "-",
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+        "-c:v", "libx264", "-preset", "fast", "-tune", "stillimage", "-crf", "21",
         "-threads", "2",
         "-bf", "0",
         "-pix_fmt", "yuv420p", "-profile:v", "high", "-level:v", "4.1",

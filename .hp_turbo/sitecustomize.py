@@ -440,7 +440,7 @@ if _HP_STAGE == "PREPARE":
         aac_rc = subprocess.call(
             [
                 "ffmpeg", "-y", "-i", master_src,
-                "-c:a", "aac", "-b:a", "256k",
+                "-c:a", "aac", "-b:a", "160k",
                 master_m4a,
             ],
             stdout=subprocess.DEVNULL,
