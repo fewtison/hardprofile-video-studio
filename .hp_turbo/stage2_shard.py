@@ -138,6 +138,8 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         job = json.load(jf)
 
     fps = int(meta["fps"])
+    vid_w = int(meta.get("width", 1920))
+    vid_h = int(meta.get("height", 1080))
     total_acts = int(meta["total_acts"])
     all_units = meta["units"]
     units = [all_units[idx] for idx in unit_indices if 0 <= idx < len(all_units)]
@@ -195,7 +197,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
         "--allow-file-access-from-files",
-        "--window-size=1920,1080",
+        f"--window-size={vid_w},{vid_h}",
         "--hide-scrollbars",
         "--mute-audio",
     ]
@@ -218,7 +220,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                     page.close()
                 except Exception:
                     pass
-            page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
+            page = browser.new_page(viewport={"width": vid_w, "height": vid_h}, device_scale_factor=1)
             page.set_default_timeout(18000)
             page.set_default_navigation_timeout(18000)
             page.on("pageerror", lambda err: hb["js_errors"].append(str(err)))
@@ -264,7 +266,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                 })
                 raw = base64.b64decode(res["data"])
                 if cdp_mode == 0:
-                    if _jpeg_dimensions(raw) != (1920, 1080):
+                    if _jpeg_dimensions(raw) != (vid_w, vid_h):
                         cdp_mode = -1
                         return page.screenshot(type="jpeg", quality=qual, timeout=12000)
                     cdp_mode = 1
@@ -349,10 +351,10 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         _touch(f"prepareAction + аудит границ (сцена {s_i+1}, шаг {a_i+1})", limit=22.0)
         page.evaluate("([a, pct]) => window.prepareAction(a, pct)", [act_payload, pct])
         bounds = page.evaluate("() => window.auditViewportBounds()")
-        if bounds.get("maxBottom", 0) > 1076 and not is_bumper:
+        if bounds.get("maxBottom", 0) > (vid_h - 4) and not is_bumper:
             hb["done"] = True
             raise RuntimeError(
-                f"Выход за нижнюю границу 1080p: {bounds['maxBottom']}px (сцена {s_i+1}, шаг {a_i+1})!"
+                f"Выход за нижнюю границу {vid_w}x{vid_h}: {bounds['maxBottom']}px (сцена {s_i+1}, шаг {a_i+1})!"
             )
 
         tmp_seg_path = os.path.join(out_dir, f"_tmp_seg_u{u_idx:04d}.mp4")
