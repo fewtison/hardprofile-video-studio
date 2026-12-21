@@ -1,0 +1,36 @@
+{
+  "out_name": "HardProfile_Shorts04_Derivative_9x16.mp4",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "transition_frames": 0,
+  "total_acts": 2,
+  "num_scenes": 2,
+  "num_units": 2,
+  "units": [
+    {
+      "u_idx": 0,
+      "s_i": 0,
+      "a_i": 0,
+      "frames": 308,
+      "weight": 308
+    },
+    {
+      "u_idx": 1,
+      "s_i": 1,
+      "a_i": 0,
+      "frames": 390,
+      "weight": 390
+    }
+  ],
+  "shards": [
+    [
+      0,
+      1
+    ],
+    [
+      1,
+      2
+    ]
+  ]
+}

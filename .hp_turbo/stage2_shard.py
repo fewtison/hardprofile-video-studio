@@ -226,7 +226,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
             page.set_default_navigation_timeout(18000)
             page.on("pageerror", lambda err: hb["js_errors"].append(str(err)))
             page.goto(board_url, wait_until="domcontentloaded", timeout=16000)
-            page.wait_for_function("window.__BOARD_READY__ === true", timeout=16000)
+            page.wait_for_function("window.__BOARD_READY__ === true || (!window.MathJax && typeof window.initScene === 'function' && document.readyState === 'complete')", timeout=16000)
             break
         except Exception:
             if attempt == 2:

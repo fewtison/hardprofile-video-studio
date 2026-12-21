@@ -1,10 +1,107 @@
+import ast
+import base64
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import zipfile
+import zlib
+
+
+def _extract_scenes_and_board_from_job(job_py_path: str):
+    """Извлекает ALL_SCENES и свежий board.html из скрипта урока без запуска синтеза ElevenLabs."""
+    try:
+        outer_txt = open(job_py_path, "r", encoding="utf-8").read()
+        m_pipe = re.search(r'PIPELINE_Z64\s*=\s*"([^"]+)"', outer_txt)
+        inner_txt = (
+            zlib.decompress(base64.b64decode(m_pipe.group(1))).decode("utf-8")
+            if m_pipe else outer_txt
+        )
+        m_board = re.search(r'BOARD_Z64\s*=\s*"([^"]+)"', inner_txt)
+        if not m_board:
+            return None, None
+        board_bytes = zlib.decompress(base64.b64decode(m_board.group(1)))
+
+        tree = ast.parse(inner_txt)
+        scenes_obj = None
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "ALL_SCENES":
+                        val = node.value
+                        if (
+                            isinstance(val, ast.Call)
+                            and getattr(val.func, "attr", "") == "loads"
+                            and val.args
+                            and isinstance(val.args[0], ast.Constant)
+                        ):
+                            scenes_obj = json.loads(val.args[0].value)
+                        else:
+                            scenes_obj = ast.literal_eval(val)
+                        break
+        return scenes_obj, board_bytes
+    except Exception:
+        return None, None
+
+
+def _spoken_signature(scenes_list: list) -> list:
+    sig = []
+    for sc in (scenes_list or []):
+        if not isinstance(sc, dict):
+            continue
+        sc_t = str(sc.get("type", ""))
+        if sc_t.endswith("_bumper"):
+            sig.append(("BUMPER", sc_t, round(float(sc.get("duration_sec", 2.5)), 3)))
+        else:
+            clauses = []
+            for act in sc.get("actions", []):
+                clauses.append((str(act.get("s1", "")), str(act.get("s2", "")), str(act.get("r1", "")), str(act.get("r2", ""))))
+            sig.append(("SPOKEN", clauses))
+    return sig
+
+
+def _try_reuse_prebuilt(jf_name: str, pfx: str, reuse_dir: str, plan_dir: str, audio_dir: str) -> dict | None:
+    if not os.path.isdir(reuse_dir):
+        return None
+    r_meta = os.path.join(reuse_dir, f"{pfx}meta.json")
+    r_job  = os.path.join(reuse_dir, f"{pfx}render_job.json")
+    r_m4a  = os.path.join(reuse_dir, f"{pfx}lesson_master.m4a")
+    r_wav  = os.path.join(reuse_dir, f"{pfx}lesson_master.wav")
+    if not (os.path.isfile(r_meta) and os.path.isfile(r_job) and (os.path.isfile(r_m4a) or os.path.isfile(r_wav))):
+        return None
+
+    new_scenes, new_board_bytes = _extract_scenes_and_board_from_job(jf_name)
+    if not new_scenes or not new_board_bytes:
+        return None
+
+    try:
+        old_job = json.loads(open(r_job, "r", encoding="utf-8").read())
+        old_meta = json.loads(open(r_meta, "r", encoding="utf-8").read())
+    except Exception:
+        return None
+
+    if _spoken_signature(new_scenes) != _spoken_signature(old_job.get("scenes", [])):
+        return None
+
+    # 100% совпадение реплик! Подставляем свежий исправленный board.html и готовый мастер-звук (0 запросов к ElevenLabs!)
+    old_job["scenes"] = new_scenes
+    with open(os.path.join(plan_dir, f"{pfx}board.html"), "wb") as bf:
+        bf.write(new_board_bytes)
+    with open(os.path.join(plan_dir, f"{pfx}render_job.json"), "w", encoding="utf-8") as jf:
+        json.dump(old_job, jf, ensure_ascii=False)
+    with open(os.path.join(plan_dir, f"{pfx}meta.json"), "w", encoding="utf-8") as mf:
+        json.dump(old_meta, mf, ensure_ascii=False, indent=2)
+
+    if os.path.isfile(r_m4a):
+        shutil.copyfile(r_m4a, os.path.join(audio_dir, f"{pfx}lesson_master.m4a"))
+    elif os.path.isfile(r_wav):
+        shutil.copyfile(r_wav, os.path.join(audio_dir, f"{pfx}lesson_master.wav"))
+
+    print(f"  💎 [ZERO-CREDIT LOCK] Для {old_meta.get('out_name', jf_name)} взят готовый мастер-звук прошлого запуска (0 запросов к ElevenLabs, 0 кредитов)!", flush=True)
+    return old_meta
 
 
 def _prune_eleven_cache(cache_dir: str, max_mb: int = 350, target_mb: int = 240):
@@ -72,6 +169,7 @@ def main():
     root = os.path.abspath(".")
     plan_dir = os.path.join(root, "_hp_plan")
     audio_dir = os.path.join(root, "_hp_audio")
+    reuse_dir = os.path.join(root, "_reuse_audio_plan")
 
     for d in (plan_dir, audio_dir):
         if os.path.exists(d):
@@ -128,6 +226,14 @@ def main():
 
     for j_idx, jf_name in enumerate(job_scripts):
         pfx = f"j{j_idx}_" if is_multi else ""
+
+        # Сначала проверяем готовый мастер-звук прошлого рана (0 запросов к ElevenLabs!)
+        reused_meta = _try_reuse_prebuilt(jf_name, pfx, reuse_dir, plan_dir, audio_dir)
+        if reused_meta is not None:
+            job_metas[pfx] = reused_meta
+            job_prefixes.append(pfx)
+            continue
+
         tmp_p = os.path.join(root, f"_tmp_plan_{j_idx}")
         tmp_a = os.path.join(root, f"_tmp_audio_{j_idx}")
         marker_p = os.path.join(root, f".hp_prepared_ok_{j_idx}")
@@ -136,7 +242,7 @@ def main():
                 shutil.rmtree(td)
 
         if is_multi:
-            print(f"\n🎬 [ЗАДАЧА {j_idx+1}/{len(job_scripts)}] Озвучка и план ({jf_name})...", flush=True)
+            print(f"\n🎬 [ЗАДАЧА {j_idx+1}/{len(job_scripts)}] Озвучка из кэша / план ({jf_name})...", flush=True)
 
         env = os.environ.copy()
         old_pp = env.get("PYTHONPATH", "")
