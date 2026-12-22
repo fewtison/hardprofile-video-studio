@@ -103,26 +103,29 @@ def _build_transition_clip(args):
     return out_clip
 
 
-def main():
+def _mux_one_job(pfx: str, file_map: dict, work_root: str, rescue_root: str):
     t0 = time.time()
-    dl_dir = os.path.abspath("_dl_all")
-    work_dir = os.path.abspath("_hp_mux_work")
-    rescue_dir = os.path.abspath("_hp_mux_rescue")
+    sub_tag = pfx.rstrip("_") or "single"
+    work_dir = os.path.join(work_root, sub_tag)
+    rescue_dir = os.path.join(rescue_root, sub_tag)
     os.makedirs(work_dir, exist_ok=True)
 
-    file_map = _index_all_files(dl_dir)
-    for req in ("meta.json", "render_job.json"):
+    meta_key = f"{pfx}meta.json"
+    job_key = f"{pfx}render_job.json"
+    for req in (meta_key, job_key):
         if req not in file_map:
             raise SystemExit(f"❌ В артефактах не найден {req}")
 
-    has_m4a = "lesson_master.m4a" in file_map
-    has_wav = "lesson_master.wav" in file_map
+    m4a_key = f"{pfx}lesson_master.m4a"
+    wav_key = f"{pfx}lesson_master.wav"
+    has_m4a = m4a_key in file_map
+    has_wav = wav_key in file_map
     if not has_m4a and not has_wav:
-        raise SystemExit("❌ В артефактах не найден мастер-звук (lesson_master.m4a / .wav)")
+        raise SystemExit(f"❌ В артефактах не найден мастер-звук ({m4a_key} / {wav_key})")
 
-    with open(file_map["meta.json"], "r", encoding="utf-8") as mf:
+    with open(file_map[meta_key], "r", encoding="utf-8") as mf:
         meta = json.load(mf)
-    with open(file_map["render_job.json"], "r", encoding="utf-8") as jf:
+    with open(file_map[job_key], "r", encoding="utf-8") as jf:
         job = json.load(jf)
 
     fps = int(meta["fps"])
@@ -131,46 +134,43 @@ def main():
     scenes = job["scenes"]
     units = meta["units"]
 
-    # Check if any unit or boundary JPEG was missed due to a stalled GitHub matrix runner!
     missing_u = []
     for u in units:
         u_idx = int(u["u_idx"])
         s_i = int(u["s_i"])
         a_i = int(u["a_i"])
         acts = scenes[s_i].get("actions", [])
-        sk = f"seg_u{u_idx:04d}.mp4"
+        sk = f"{pfx}seg_u{u_idx:04d}.mp4"
         need = sk not in file_map
-        if not need and a_i == 0 and f"first_{s_i:02d}.jpg" not in file_map:
+        if not need and a_i == 0 and f"{pfx}first_{s_i:02d}.jpg" not in file_map:
             need = True
-        if not need and acts and a_i == len(acts) - 1 and f"last_{s_i:02d}.jpg" not in file_map:
+        if not need and acts and a_i == len(acts) - 1 and f"{pfx}last_{s_i:02d}.jpg" not in file_map:
             need = True
         if need:
             missing_u.append(u_idx)
 
     if missing_u:
         if len(missing_u) > 18:
-            raise SystemExit(
-                f"❌ Отсутствует слишком много сегментов ({len(missing_u)} из {len(units)}) — проверь лог рендер-серверов."
-            )
+            raise SystemExit(f"❌ [{out_name}] Отсутствует слишком много сегментов ({len(missing_u)} из {len(units)}).")
         if "stage2_shard.py" not in file_map:
-            raise SystemExit(f"❌ Отсутствуют сегменты {missing_u}, и не найден stage2_shard.py для досборки.")
-        plan_dir = os.path.dirname(file_map["meta.json"])
+            raise SystemExit(f"❌ Отсутствуют сегменты {missing_u}, и не найден stage2_shard.py.")
+        plan_dir = os.path.dirname(file_map[meta_key])
         os.makedirs(rescue_dir, exist_ok=True)
         pw_py = _ensure_playwright_python()
         u_csv = ",".join(str(x) for x in missing_u)
-        rc = subprocess.call(
-            [pw_py, "-u", file_map["stage2_shard.py"], "--rescue-units", plan_dir, rescue_dir, u_csv],
-            stdin=subprocess.DEVNULL,
-        )
+        cmd_r = [pw_py, "-u", file_map["stage2_shard.py"], "--rescue-units", plan_dir, rescue_dir, u_csv]
+        if pfx:
+            cmd_r.append(pfx)
+        rc = subprocess.call(cmd_r, stdin=subprocess.DEVNULL)
         if rc != 0:
-            raise SystemExit(f"❌ Авто-досборка сегментов {missing_u} завершилась с ошибкой (код {rc}).")
+            raise SystemExit(f"❌ Авто-досборка сегментов {missing_u} для {out_name} завершилась с ошибкой ({rc}).")
         file_map.update(_index_all_files(rescue_dir))
 
     trans_tasks = []
     if trans_frames > 0 and len(scenes) > 1:
         for s_i in range(1, len(scenes)):
-            lk = f"last_{s_i-1:02d}.jpg"
-            fk = f"first_{s_i:02d}.jpg"
+            lk = f"{pfx}last_{s_i-1:02d}.jpg"
+            fk = f"{pfx}first_{s_i:02d}.jpg"
             if lk not in file_map or fk not in file_map:
                 raise SystemExit(f"❌ Не найдены кадры перехода {lk} -> {fk}")
             out_tr = os.path.join(work_dir, f"trans_{s_i:02d}.mp4")
@@ -189,7 +189,7 @@ def main():
         if s_i > 0 and trans_frames > 0:
             concat_entries.append(os.path.join(work_dir, f"trans_{s_i:02d}.mp4"))
         for _a in acts:
-            sk = f"seg_u{u_idx:04d}.mp4"
+            sk = f"{pfx}seg_u{u_idx:04d}.mp4"
             if sk not in file_map:
                 raise SystemExit(f"❌ Отсутствует видеосегмент {sk}")
             concat_entries.append(file_map[sk])
@@ -202,10 +202,10 @@ def main():
             cf.write(f"file '{safe_p}'\n")
 
     if has_m4a:
-        audio_in = file_map["lesson_master.m4a"]
+        audio_in = file_map[m4a_key]
         audio_args = ["-c:a", "copy"]
     else:
-        audio_in = file_map["lesson_master.wav"]
+        audio_in = file_map[wav_key]
         audio_args = ["-c:a", "aac", "-b:a", "160k"]
 
     subprocess.run([
@@ -220,6 +220,23 @@ def main():
 
     mb = os.path.getsize(out_name) / (1024 * 1024)
     print(f"🔥 ФИНАЛЬНЫЙ МАСТЕР СОБРАН ЗА {time.time() - t0:.2f}с: {out_name} ({mb:.1f} МБ)", flush=True)
+
+
+def main():
+    dl_dir = os.path.abspath("_dl_all")
+    work_root = os.path.abspath("_hp_mux_work")
+    rescue_root = os.path.abspath("_hp_mux_rescue")
+    os.makedirs(work_root, exist_ok=True)
+
+    file_map = _index_all_files(dl_dir)
+    if "global_matrix.json" in file_map:
+        with open(file_map["global_matrix.json"], "r", encoding="utf-8") as gmf:
+            prefixes = json.load(gmf).get("jobs") or [""]
+    else:
+        prefixes = [""]
+
+    for pfx in prefixes:
+        _mux_one_job(str(pfx), file_map, work_root, rescue_root)
 
 
 if __name__ == "__main__":

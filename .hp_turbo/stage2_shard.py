@@ -131,13 +131,16 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
     wd_thread.start()
 
     from playwright.sync_api import sync_playwright
+    pfx = os.environ.get("HP_FILE_PREFIX", "")
 
-    with open(_locate_file(plan_dir, "meta.json"), "r", encoding="utf-8") as mf:
+    with open(_locate_file(plan_dir, f"{pfx}meta.json"), "r", encoding="utf-8") as mf:
         meta = json.load(mf)
-    with open(_locate_file(plan_dir, "render_job.json"), "r", encoding="utf-8") as jf:
+    with open(_locate_file(plan_dir, f"{pfx}render_job.json"), "r", encoding="utf-8") as jf:
         job = json.load(jf)
 
     fps = int(meta["fps"])
+    vid_w = int(meta.get("width", 1920))
+    vid_h = int(meta.get("height", 1080))
     total_acts = int(meta["total_acts"])
     all_units = meta["units"]
     units = [all_units[idx] for idx in unit_indices if 0 <= idx < len(all_units)]
@@ -150,11 +153,11 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         s_i = int(u["s_i"])
         a_i = int(u["a_i"])
         acts = scenes[s_i].get("actions", [])
-        seg_p = os.path.join(out_dir, f"seg_u{u_idx:04d}.mp4")
+        seg_p = os.path.join(out_dir, f"{pfx}seg_u{u_idx:04d}.mp4")
         ok = os.path.isfile(seg_p) and os.path.getsize(seg_p) > 1024
-        if ok and a_i == 0 and not os.path.isfile(os.path.join(out_dir, f"first_{s_i:02d}.jpg")):
+        if ok and a_i == 0 and not os.path.isfile(os.path.join(out_dir, f"{pfx}first_{s_i:02d}.jpg")):
             ok = False
-        if ok and acts and a_i == len(acts) - 1 and not os.path.isfile(os.path.join(out_dir, f"last_{s_i:02d}.jpg")):
+        if ok and acts and a_i == len(acts) - 1 and not os.path.isfile(os.path.join(out_dir, f"{pfx}last_{s_i:02d}.jpg")):
             ok = False
         if not ok:
             pending_check.append(u_idx)
@@ -169,7 +172,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         act_offsets.append(act_offsets[-1] + n_spoken)
         frame_offsets.append(frame_offsets[-1] + sum(int(m["frames"]) for m in action_meta[s_i]))
 
-    board_path = os.path.abspath(_locate_file(plan_dir, "board.html"))
+    board_path = os.path.abspath(_locate_file(plan_dir, f"{pfx}board.html"))
     board_url = pathlib.Path(board_path).as_uri()
 
     x264_cmd_base = [
@@ -195,7 +198,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
         "--allow-file-access-from-files",
-        "--window-size=1920,1080",
+        f"--window-size={vid_w},{vid_h}",
         "--hide-scrollbars",
         "--mute-audio",
     ]
@@ -218,12 +221,12 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                     page.close()
                 except Exception:
                     pass
-            page = browser.new_page(viewport={"width": 1920, "height": 1080}, device_scale_factor=1)
+            page = browser.new_page(viewport={"width": vid_w, "height": vid_h}, device_scale_factor=1)
             page.set_default_timeout(18000)
             page.set_default_navigation_timeout(18000)
             page.on("pageerror", lambda err: hb["js_errors"].append(str(err)))
             page.goto(board_url, wait_until="domcontentloaded", timeout=16000)
-            page.wait_for_function("window.__BOARD_READY__ === true", timeout=16000)
+            page.wait_for_function("window.__BOARD_READY__ === true || (!window.MathJax && typeof window.initScene === 'function' && document.readyState === 'complete')", timeout=16000)
             break
         except Exception:
             if attempt == 2:
@@ -264,7 +267,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                 })
                 raw = base64.b64decode(res["data"])
                 if cdp_mode == 0:
-                    if _jpeg_dimensions(raw) != (1920, 1080):
+                    if _jpeg_dimensions(raw) != (vid_w, vid_h):
                         cdp_mode = -1
                         return page.screenshot(type="jpeg", quality=qual, timeout=12000)
                     cdp_mode = 1
@@ -284,11 +287,11 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         if not acts:
             continue
 
-        seg_path = os.path.join(out_dir, f"seg_u{u_idx:04d}.mp4")
+        seg_path = os.path.join(out_dir, f"{pfx}seg_u{u_idx:04d}.mp4")
         unit_already_ok = os.path.isfile(seg_path) and os.path.getsize(seg_path) > 1024
-        if unit_already_ok and a_i == 0 and not os.path.isfile(os.path.join(out_dir, f"first_{s_i:02d}.jpg")):
+        if unit_already_ok and a_i == 0 and not os.path.isfile(os.path.join(out_dir, f"{pfx}first_{s_i:02d}.jpg")):
             unit_already_ok = False
-        if unit_already_ok and a_i == len(acts) - 1 and not os.path.isfile(os.path.join(out_dir, f"last_{s_i:02d}.jpg")):
+        if unit_already_ok and a_i == len(acts) - 1 and not os.path.isfile(os.path.join(out_dir, f"{pfx}last_{s_i:02d}.jpg")):
             unit_already_ok = False
         if unit_already_ok:
             continue
@@ -349,14 +352,14 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
         _touch(f"prepareAction + аудит границ (сцена {s_i+1}, шаг {a_i+1})", limit=22.0)
         page.evaluate("([a, pct]) => window.prepareAction(a, pct)", [act_payload, pct])
         bounds = page.evaluate("() => window.auditViewportBounds()")
-        if bounds.get("maxBottom", 0) > 1076 and not is_bumper:
+        if bounds.get("maxBottom", 0) > (vid_h - 4) and not is_bumper:
             hb["done"] = True
             raise RuntimeError(
-                f"Выход за нижнюю границу 1080p: {bounds['maxBottom']}px (сцена {s_i+1}, шаг {a_i+1})!"
+                f"Выход за нижнюю границу {vid_w}x{vid_h}: {bounds['maxBottom']}px (сцена {s_i+1}, шаг {a_i+1})!"
             )
 
-        tmp_seg_path = os.path.join(out_dir, f"_tmp_seg_u{u_idx:04d}.mp4")
-        err_log_path = os.path.join(out_dir, f"seg_u{u_idx:04d}.err")
+        tmp_seg_path = os.path.join(out_dir, f"_tmp_{pfx}seg_u{u_idx:04d}.mp4")
+        err_log_path = os.path.join(out_dir, f"{pfx}seg_u{u_idx:04d}.err")
         err_f = open(err_log_path, "wb")
         ff_proc = subprocess.Popen(
             x264_cmd_base + [tmp_seg_path],
@@ -377,7 +380,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                 set_frame_state(prog, e_val, global_f)
                 jpg_bytes = grab_jpeg(86)
                 if a_i == 0 and f_i == 0:
-                    with open(os.path.join(out_dir, f"first_{s_i:02d}.jpg"), "wb") as fj:
+                    with open(os.path.join(out_dir, f"{pfx}first_{s_i:02d}.jpg"), "wb") as fj:
                         fj.write(jpg_bytes)
                 last_still = jpg_bytes
                 ff_proc.stdin.write(jpg_bytes)
@@ -400,7 +403,7 @@ def run_local_worker(plan_dir: str, out_dir: str, shard_id: int, worker_id: int,
                     ff_proc.stdin.write(last_still)
 
             if a_i == len(acts) - 1 and last_still is not None:
-                with open(os.path.join(out_dir, f"last_{s_i:02d}.jpg"), "wb") as lj:
+                with open(os.path.join(out_dir, f"{pfx}last_{s_i:02d}.jpg"), "wb") as lj:
                     lj.write(last_still)
 
             ff_proc.stdin.close()
@@ -581,14 +584,16 @@ def main():
         out_dir = os.path.abspath(sys.argv[3])
         os.makedirs(out_dir, exist_ok=True)
         u_indices = [int(x) for x in sys.argv[4].split(",") if x.strip()]
-        with open(_locate_file(plan_dir, "meta.json"), "r", encoding="utf-8") as mf:
+        pfx = sys.argv[5] if len(sys.argv) >= 6 else ""
+        os.environ["HP_FILE_PREFIX"] = pfx
+        with open(_locate_file(plan_dir, f"{pfx}meta.json"), "r", encoding="utf-8") as mf:
             meta = json.load(mf)
         all_u = meta["units"]
         cpu_cnt = os.cpu_count() or 4
         max_w = min(len(u_indices), max(1, min(4, cpu_cnt)))
         slices = _split_local_workers([int(all_u[i]["weight"]) for i in u_indices], max_w)
         batches = [u_indices[a:b] for (a, b) in slices]
-        print(f"🛠️ [Авто-досборка Mux] Дорендериваем {len(u_indices)} такт(ов) в {len(batches)} потока Chrome...", flush=True)
+        print(f"🛠️ [Авто-досборка Mux {pfx}] Дорендериваем {len(u_indices)} такт(ов) в {len(batches)} потока Chrome...", flush=True)
         _supervise_unit_batches(plan_dir, out_dir, 99, batches, hard_timeout=170.0)
         return
 
@@ -597,10 +602,21 @@ def main():
     out_dir = os.path.abspath("_hp_shard_out")
     os.makedirs(out_dir, exist_ok=True)
 
-    with open(_locate_file(plan_dir, "meta.json"), "r", encoding="utf-8") as mf:
-        meta = json.load(mf)
-
-    u0, u1 = meta["shards"][shard_id]
+    pfx = ""
+    try:
+        gmat_path = _locate_file(plan_dir, "global_matrix.json")
+        with open(gmat_path, "r", encoding="utf-8") as gmf:
+            gmat = json.load(gmf)
+        g_entry = gmat["global_shards"][shard_id]
+        pfx = str(g_entry.get("pfx", ""))
+        u0, u1 = int(g_entry["u0"]), int(g_entry["u1"])
+        os.environ["HP_FILE_PREFIX"] = pfx
+        with open(_locate_file(plan_dir, f"{pfx}meta.json"), "r", encoding="utf-8") as mf:
+            meta = json.load(mf)
+    except FileNotFoundError:
+        with open(_locate_file(plan_dir, "meta.json"), "r", encoding="utf-8") as mf:
+            meta = json.load(mf)
+        u0, u1 = meta["shards"][shard_id]
     shard_units = meta["units"][u0:u1]
     cpu_cnt = os.cpu_count() or 4
     max_local_workers = min(len(shard_units), max(1, min(4, cpu_cnt)))
