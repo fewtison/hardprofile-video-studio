@@ -63,6 +63,45 @@ def _spoken_signature(scenes_list: list) -> list:
     return sig
 
 
+
+def _try_instant_full_mux(jf_name: str, pfx: str, reuse_dir: str) -> str | None:
+    """Если в reuse_dir уже лежат готовые видеосегменты seg_u*.mp4 и звук — склеивает мастер за 0.2с прямо на Этапе 1 (0 кредитов ElevenLabs, 0 шард-серверов)!"""
+    if not os.path.isdir(reuse_dir) or pfx != "":
+        return None
+    r_meta = os.path.join(reuse_dir, "meta.json")
+    r_job  = os.path.join(reuse_dir, "render_job.json")
+    r_m4a  = os.path.join(reuse_dir, "lesson_master.m4a")
+    r_wav  = os.path.join(reuse_dir, "lesson_master.wav")
+    if not (os.path.isfile(r_meta) and os.path.isfile(r_job) and (os.path.isfile(r_m4a) or os.path.isfile(r_wav))):
+        return None
+    new_scenes, _ = _extract_scenes_and_board_from_job(jf_name)
+    if not new_scenes:
+        return None
+    try:
+        old_job  = json.loads(open(r_job, "r", encoding="utf-8").read())
+        old_meta = json.loads(open(r_meta, "r", encoding="utf-8").read())
+    except Exception:
+        return None
+    if _spoken_signature(new_scenes) != _spoken_signature(old_job.get("scenes", [])):
+        return None
+    if int(old_meta.get("transition_frames", 0)) != 0:
+        return None
+    units = old_meta.get("units") or []
+    seg_paths = [os.path.join(reuse_dir, f"seg_u{int(u['u_idx']):04d}.mp4") for u in units]
+    if not seg_paths or not all(os.path.isfile(sp) and os.path.getsize(sp) > 1024 for sp in seg_paths):
+        return None
+
+    from stage3_mux import mux_segments_deadlock_free
+    out_name = os.path.basename(old_meta["out_name"])
+    has_m4a = os.path.isfile(r_m4a)
+    audio_in = r_m4a if has_m4a else r_wav
+    print(f"⚡ [INSTANT CLOUD MUX] Найдены все готовые сегменты и мастер-звук для {out_name} (0 запросов к ElevenLabs)!", flush=True)
+    mux_segments_deadlock_free(seg_paths, audio_in, has_m4a, "_fast_mux_work", out_name)
+    if os.path.isfile(out_name) and os.path.getsize(out_name) > 10000:
+        return out_name
+    return None
+
+
 def _try_reuse_prebuilt(jf_name: str, pfx: str, reuse_dir: str, plan_dir: str, audio_dir: str) -> dict | None:
     if not os.path.isdir(reuse_dir):
         return None
@@ -224,8 +263,14 @@ def main():
     job_prefixes = []
     job_metas = {}
 
+    # Если это одиночная сборка и GH_TOKEN доступен, проверяем быстрый подхват готовых шардов при повторе после сбоя mux
     for j_idx, jf_name in enumerate(job_scripts):
         pfx = f"j{j_idx}_" if is_multi else ""
+
+        if not is_multi:
+            fast_mp4 = _try_instant_full_mux(jf_name, pfx, reuse_dir)
+            if fast_mp4:
+                break
 
         # Сначала проверяем готовый мастер-звук прошлого рана (0 запросов к ElevenLabs!)
         reused_meta = _try_reuse_prebuilt(jf_name, pfx, reuse_dir, plan_dir, audio_dir)
