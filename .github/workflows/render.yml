@@ -191,7 +191,6 @@ jobs:
             sudo apt-get install -y -qq ffmpeg </dev/null
           fi
           STAGE3_PY=$(find _dl_all -name "stage3_mux.py" | head -n 1)
-          echo "▶ Запуск муксера: $STAGE3_PY ($(ffmpeg -version | head -n 1))"
           set +e
           python3 -u "$STAGE3_PY" </dev/null
           RC=$?
