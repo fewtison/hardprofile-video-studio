@@ -3,3 +3,5 @@ Pillow
 requests
 numpy
 edge-tts
+imageio-ffmpeg>=0.5.1
+playwright>=1.49.0

@@ -14,13 +14,14 @@ concurrency:
 
 jobs:
   prepare:
-    name: "1/3 • Озвучка ElevenLabs и таймлайн (Turbo TTS v3.5 Smart-Size)"
+    name: "1/3 • Озвучка ElevenLabs и таймлайн (Turbo TTS v3.6 Zero-Apt)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 14
     outputs:
       mode: ${{ steps.prep.outputs.mode }}
       matrix_json: ${{ steps.prep.outputs.matrix_json }}
       shard_count: ${{ steps.prep.outputs.shard_count }}
+      venv_key: ${{ steps.venv_setup.outputs.venv_key }}
     env:
       ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
       PYTHONUNBUFFERED: "1"
@@ -31,27 +32,47 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Restore Audio Python Venv Cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.hp_prep_venv
-          key: hp-prep-venv-u24-v3-${{ hashFiles('requirements.txt') }}
-
-      - name: Activate Fast Python Environment
+      - name: Compute Unified Studio Venv Key
+        id: venv_setup
         run: |
-          if ! "$HOME/.hp_prep_venv/bin/python" -c "import numpy, soundfile, requests, PIL" 2>/dev/null; then
-            rm -rf "$HOME/.hp_prep_venv"
+          VKEY="hp-studio-venv-u24-v36-${{ hashFiles('requirements.txt') }}"
+          echo "venv_key=$VKEY" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Unified Studio Venv (Python + Playwright + Static FFmpeg)
+        id: venv_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.hp_studio_venv
+          key: ${{ steps.venv_setup.outputs.venv_key }}
+          restore-keys: |
+            hp-studio-venv-u24-v36-
+
+      - name: Activate Unified Venv & Static FFmpeg (Zero Apt-Get)
+        id: venv_build
+        run: |
+          VENV="$HOME/.hp_studio_venv"
+          NEED_SAVE="0"
+          if ! "$VENV/bin/python" -c "import numpy, soundfile, requests, PIL, playwright, imageio_ffmpeg" 2>/dev/null; then
+            rm -rf "$VENV"
             HP_PY=$(ls -1d /opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3 2>/dev/null | sort -V | tail -n 1 || true)
             if [ -z "$HP_PY" ] || [ ! -x "$HP_PY" ]; then HP_PY=$(command -v python3); fi
-            if ! "$HP_PY" -m venv "$HOME/.hp_prep_venv" 2>/dev/null; then
-              sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true
-              sudo apt-get update -qq || true
-              sudo apt-get install -y -qq python3-venv
-              python3 -m venv "$HOME/.hp_prep_venv"
-            fi
-            "$HOME/.hp_prep_venv/bin/pip" install -q --disable-pip-version-check --prefer-binary -r requirements.txt
+            "$HP_PY" -m venv "$VENV"
+            "$VENV/bin/pip" install -q --no-cache-dir --disable-pip-version-check --prefer-binary -r requirements.txt
+            NEED_SAVE="1"
           fi
-          echo "$HOME/.hp_prep_venv/bin" >> "$GITHUB_PATH"
+          FF_BIN=$("$VENV/bin/python" -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())")
+          chmod +x "$FF_BIN" 2>/dev/null || true
+          ln -sf "$FF_BIN" "$VENV/bin/ffmpeg"
+          "$VENV/bin/ffmpeg" -version >/dev/null
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+          echo "need_save=$NEED_SAVE" >> "$GITHUB_OUTPUT"
+
+      - name: Save Unified Studio Venv For All 18 Render Shards & Mux
+        if: steps.venv_cache.outputs.cache-hit != 'true' || steps.venv_build.outputs.need_save == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.hp_studio_venv
+          key: ${{ steps.venv_setup.outputs.venv_key }}
 
       - name: Restore ElevenLabs Audio Cache
         uses: actions/cache/restore@v4
@@ -61,7 +82,7 @@ jobs:
           restore-keys: |
             eleven-v32-clean-
 
-      - name: Synthesize Parallel ElevenLabs Audio & Build 56-Core Plan
+      - name: Synthesize Parallel ElevenLabs Audio & Build 72-Core Plan
         id: prep
         run: |
           rm -f *.mp4
@@ -109,7 +130,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.mode == 'matrix'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 11
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -119,44 +140,46 @@ jobs:
 
     steps:
       - name: Download Render Plan & Engine
-        timeout-minutes: 1
+        timeout-minutes: 2
         uses: actions/download-artifact@v4
         with:
           name: hp-render-plan
           path: _hp_plan
 
-      - name: Render 1080p@30fps H.264 Shard (Deterministic Venv + Hard Kill)
-        timeout-minutes: 4
+      - name: Restore Cached Studio Venv (Zero Apt-Get)
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.hp_studio_venv
+          key: ${{ needs.prepare.outputs.venv_key }}
+          restore-keys: |
+            hp-studio-venv-u24-v36-
+
+      - name: Render 1080p@30fps H.264 Shard (Static FFmpeg + Graceful Deadline)
+        timeout-minutes: 8
         run: |
-          PW_VENV="$HOME/.hp_pw_venv"
-          if [ ! -x "$PW_VENV/bin/python" ] || ! "$PW_VENV/bin/python" -c "import playwright" 2>/dev/null; then
-            rm -rf "$PW_VENV"
+          VENV="$HOME/.hp_studio_venv"
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import playwright, imageio_ffmpeg, PIL" 2>/dev/null; then
+            rm -rf "$VENV"
             BASE_PY=$(ls -1d /opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3 2>/dev/null | sort -V | tail -n 1 || true)
             if [ -z "$BASE_PY" ] || [ ! -x "$BASE_PY" ]; then BASE_PY=$(command -v python3); fi
-            if ! "$BASE_PY" -m venv "$PW_VENV" </dev/null 2>/dev/null; then
-              sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true
-              sudo apt-get update -qq || true
-              sudo apt-get install -y -qq python3-venv </dev/null
-              python3 -m venv "$PW_VENV" </dev/null
-            fi
-            "$PW_VENV/bin/pip" install -q --no-cache-dir --disable-pip-version-check --prefer-binary "playwright>=1.49.0" </dev/null
+            "$BASE_PY" -m venv "$VENV" </dev/null
+            "$VENV/bin/pip" install -q --no-cache-dir --disable-pip-version-check --prefer-binary "playwright>=1.49.0" "imageio-ffmpeg>=0.5.1" "Pillow" </dev/null
           fi
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true
-            sudo apt-get update -qq || true
-            sudo apt-get install -y -qq ffmpeg </dev/null
-          fi
-          "$PW_VENV/bin/python" -c "import playwright.sync_api" </dev/null
+          FF_BIN=$("$VENV/bin/python" -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())")
+          chmod +x "$FF_BIN" 2>/dev/null || true
+          ln -sf "$FF_BIN" "$VENV/bin/ffmpeg"
+          export PATH="$VENV/bin:$PATH"
+          ffmpeg -version >/dev/null
           STAGE2_PY=$(find _hp_plan -name "stage2_shard.py" | head -n 1)
           set +e
-          timeout --kill-after=5s 165s "$PW_VENV/bin/python" -u "$STAGE2_PY" ${{ matrix.shard }} </dev/null
+          timeout --kill-after=5s 390s "$VENV/bin/python" -u "$STAGE2_PY" ${{ matrix.shard }} </dev/null
           RC=$?
           pkill -9 -f "chrome|chromium|playwright" 2>/dev/null || true
           exit $RC
 
       - name: Upload Rendered H.264 Segments
         if: always()
-        timeout-minutes: 1
+        timeout-minutes: 2
         uses: actions/upload-artifact@v4
         with:
           name: hp-shard-${{ matrix.shard }}
@@ -170,30 +193,45 @@ jobs:
     needs: [prepare, render_shards]
     if: needs.prepare.outputs.mode == 'matrix'
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 16
     env:
       PYTHONUNBUFFERED: "1"
 
     steps:
       - name: Download Plan, Master Audio & All Video Shards
-        timeout-minutes: 2
+        timeout-minutes: 3
         uses: actions/download-artifact@v4
         with:
           path: _dl_all
 
-      - name: Assemble Final Master MP4 (With Automatic Straggler Rescue)
-        timeout-minutes: 4
+      - name: Restore Cached Studio Venv (Zero Apt-Get)
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.hp_studio_venv
+          key: ${{ needs.prepare.outputs.venv_key }}
+          restore-keys: |
+            hp-studio-venv-u24-v36-
+
+      - name: Assemble Final Master MP4 (With 10-Min Automatic Straggler Rescue)
+        timeout-minutes: 12
         run: |
           rm -f *.mp4
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources 2>/dev/null || true
-            sudo apt-get update -qq || true
-            sudo apt-get install -y -qq ffmpeg </dev/null
+          VENV="$HOME/.hp_studio_venv"
+          if [ ! -x "$VENV/bin/python" ] || ! "$VENV/bin/python" -c "import playwright, imageio_ffmpeg, PIL" 2>/dev/null; then
+            rm -rf "$VENV"
+            BASE_PY=$(ls -1d /opt/hostedtoolcache/Python/3.1[123].*/x64/bin/python3 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$BASE_PY" ] || [ ! -x "$BASE_PY" ]; then BASE_PY=$(command -v python3); fi
+            "$BASE_PY" -m venv "$VENV" </dev/null
+            "$VENV/bin/pip" install -q --no-cache-dir --disable-pip-version-check --prefer-binary "playwright>=1.49.0" "imageio-ffmpeg>=0.5.1" "Pillow" </dev/null
           fi
+          FF_BIN=$("$VENV/bin/python" -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())")
+          chmod +x "$FF_BIN" 2>/dev/null || true
+          ln -sf "$FF_BIN" "$VENV/bin/ffmpeg"
+          export PATH="$VENV/bin:$PATH"
+          ffmpeg -version >/dev/null
           STAGE3_PY=$(find _dl_all -name "stage3_mux.py" | head -n 1)
-          echo "▶ Запуск муксера: $STAGE3_PY ($(ffmpeg -version | head -n 1))"
           set +e
-          python3 -u "$STAGE3_PY" </dev/null
+          "$VENV/bin/python" -u "$STAGE3_PY" </dev/null
           RC=$?
           pkill -9 -f "chrome|chromium|playwright" 2>/dev/null || true
           if [ "$RC" -ne 0 ]; then exit "$RC"; fi

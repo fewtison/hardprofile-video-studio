@@ -26,6 +26,8 @@ def _find_system_chrome() -> str:
     for cand in (
         "/usr/bin/google-chrome",
         "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
     ):
         if os.path.exists(cand) and os.access(cand, os.X_OK):
             return cand
@@ -453,8 +455,6 @@ if _HP_STAGE == "PREPARE":
         action_meta = job_data["action_meta"]
         fps = int(live_g.get("FPS", 30))
         trans_frames = int(live_g.get("TRANSITION_FRAMES", 10))
-        vid_w = int(live_g.get("VIDEO_WIDTH", job_data.get("width", 1920)))
-        vid_h = int(live_g.get("VIDEO_HEIGHT", job_data.get("height", 1080)))
         out_name = _extract_output_mp4_name(live_g)
 
         units = []
@@ -471,13 +471,11 @@ if _HP_STAGE == "PREPARE":
                 u_idx += 1
 
         # Scale up to 18 parallel 4-vCPU public servers = 72 vCPUs simultaneously!
-        target_shards = min(14, max(1, len(units)))
+        target_shards = min(18, max(1, len(units)))
         shards = _build_balanced_shards(weights, target_shards)
 
         meta_obj = {
             "out_name": out_name,
-            "width": vid_w,
-            "height": vid_h,
             "fps": fps,
             "transition_frames": trans_frames,
             "total_acts": int(job_data.get("total_acts", 0)),
