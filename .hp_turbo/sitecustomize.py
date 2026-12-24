@@ -455,6 +455,8 @@ if _HP_STAGE == "PREPARE":
         action_meta = job_data["action_meta"]
         fps = int(live_g.get("FPS", 30))
         trans_frames = int(live_g.get("TRANSITION_FRAMES", 10))
+        vid_w = int(live_g.get("VIDEO_WIDTH", job_data.get("width", 1920)))
+        vid_h = int(live_g.get("VIDEO_HEIGHT", job_data.get("height", 1080)))
         out_name = _extract_output_mp4_name(live_g)
 
         units = []
@@ -476,6 +478,8 @@ if _HP_STAGE == "PREPARE":
 
         meta_obj = {
             "out_name": out_name,
+            "width": vid_w,
+            "height": vid_h,
             "fps": fps,
             "transition_frames": trans_frames,
             "total_acts": int(job_data.get("total_acts", 0)),

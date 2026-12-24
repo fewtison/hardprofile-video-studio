@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: "1/3 • Озвучка ElevenLabs и таймлайн (Turbo TTS v3.6 Zero-Apt)"
+    name: "1/3 • Озвучка ElevenLabs и таймлайн (HardRender v5.0 Zero-Apt 72-Core)"
     runs-on: ubuntu-24.04
     timeout-minutes: 14
     outputs:
